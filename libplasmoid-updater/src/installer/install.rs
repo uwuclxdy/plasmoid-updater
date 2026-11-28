@@ -1728,8 +1728,8 @@ impl<'a> ImageName<'a> {
 /// The name a package directory gives the image: `<W>x<H>.<ext>` read from its
 /// header, or an SVG's own name, the one image format whose name a package
 /// keeps. A name that cannot be a file name is refused only when the image's
-/// bytes name no raster format: a header that names one, or a header too short
-/// to read that opens with a raster's signature, decides the failure itself.
+/// bytes open with no signature the size reader matches: a header it matches,
+/// even one too short to read, decides the failure itself.
 fn package_image_name(
     image: &Path,
     image_name: ImageName<'_>,
@@ -1766,11 +1766,12 @@ fn has_svg_extension(name: &OsStr) -> bool {
 /// Why an image's pixel size could not be read.
 enum SizeFailure {
     /// The header matches no supported format, or is too short to read and opens
-    /// with no raster's signature, leaving the image's name as the only thing
-    /// that could still say what it is.
+    /// with no signature the size reader matches, leaving the image's name as
+    /// the only thing that could still say what it is.
     NoFormat(String),
     /// The image itself decides: a header too short to read that opens with a
-    /// raster's signature, one naming a format whose size cannot be read, or a
+    /// signature the size reader matches, one naming a format whose size cannot
+    /// be read, one naming a format this build cannot name an image by, or a
     /// file that cannot be opened or read.
     Unreadable(String),
 }
@@ -1795,15 +1796,16 @@ fn pixel_size(image: &Path) -> Result<(imagesize::ImageSize, &'static str), Size
         Err(error @ imagesize::ImageError::NotSupported) => {
             return Err(SizeFailure::NoFormat(error.to_string()));
         }
-        Err(imagesize::ImageError::IoError(error))
-            if error.kind() == std::io::ErrorKind::UnexpectedEof =>
-        {
+        Err(imagesize::ImageError::IoError(error)) if error.kind() == ErrorKind::UnexpectedEof => {
             // imagesize 0.15.0 (Cargo.lock) fills a 12-byte header before it
             // tries any format, so a shorter body's own signature has to decide:
-            // one opening with a raster signature is a raster whose size is
-            // missing, and anything else leaves the name as the only thing that
-            // could say what it is.
-            let bytes = fs::read(image).map_err(|e| SizeFailure::Unreadable(e.to_string()))?;
+            // one opening with a signature the size reader matches is a raster
+            // whose size is missing, and anything else leaves the name as the
+            // only thing that could say what it is.
+            let mut bytes = Vec::with_capacity(12);
+            fs::File::open(image)
+                .and_then(|file| file.take(12).read_to_end(&mut bytes))
+                .map_err(|e| SizeFailure::Unreadable(e.to_string()))?;
             let mut header = [0; 12];
             for (slot, byte) in header.iter_mut().zip(bytes) {
                 *slot = byte;

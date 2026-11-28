@@ -54,8 +54,8 @@ const PNG_WITHOUT_SIZE: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR";
 /// An SVG shorter than the 12-byte header the size reader fills first: no
 /// raster signature either, so only an SVG's name can say what it is.
 const TINY_SVG: &[u8] = b"<svg></svg>";
-/// A WebP cut one byte before its `WEBP` tag: under 12 bytes, so no reader
-/// matches its format.
+/// A WebP cut one byte short of its `WEBP` tag's end: under 12 bytes, so no
+/// reader matches its format.
 const CUT_WEBP: &[u8] = b"RIFF\x00\x00\x00\x00WEB";
 /// A JPEG cut after its start-of-image marker: three bytes of a raster
 /// signature and nothing to read a size from.
@@ -403,6 +403,28 @@ fn fails_with(child: common::Child, kind: FailureKind, message: &str) {
     child.done();
 }
 
+/// Runs `test`'s child for a package directory served `body` as `served`,
+/// then checks the failure left it untouched: the directory keeps its inode
+/// and its files, and nothing is backed up.
+fn fails_untouched(test: &str, served: &'static str, body: &[u8]) {
+    let sandbox = Sandbox::new();
+    let dir = install_package(&sandbox);
+    let before = snapshot(&dir);
+    let inode = std::fs::metadata(&dir).unwrap().ino();
+    sandbox.run_child(test, &start_store(served, body.to_vec()));
+    assert_eq!(
+        std::fs::metadata(&dir).unwrap().ino(),
+        inode,
+        "the directory was replaced"
+    );
+    assert_eq!(snapshot(&dir), before, "the directory changed");
+    let backups = backups_named(&sandbox, WALLPAPER_DIR);
+    assert!(
+        backups.is_empty(),
+        "the wallpaper was backed up: {backups:?}"
+    );
+}
+
 /// The package directory after an update from `file`: exactly its patched
 /// `metadata.json` plus `image`, holding `body`.
 fn assert_rebuilt_package(sandbox: &Sandbox, image: &str, body: &[u8]) {
@@ -511,27 +533,10 @@ fn a_two_image_archive_is_refused_as_another_widget() {
         fails_with(child, FailureKind::Install, MESSAGE);
         return;
     }
-    let sandbox = Sandbox::new();
-    let dir = install_package(&sandbox);
-    let before = snapshot(&dir);
-    let inode = std::fs::metadata(&dir).unwrap().ino();
-    sandbox.run_child(
+    fails_untouched(
         "a_two_image_archive_is_refused_as_another_widget",
-        &start_store(
-            "forest.tar.gz",
-            tar_gz(&[("forest.png", PNG_2X1), ("beach.png", PNG_2X1)]),
-        ),
-    );
-    assert_eq!(
-        std::fs::metadata(&dir).unwrap().ino(),
-        inode,
-        "the directory was replaced"
-    );
-    assert_eq!(snapshot(&dir), before, "the directory changed");
-    let backups = backups_named(&sandbox, WALLPAPER_DIR);
-    assert!(
-        backups.is_empty(),
-        "the wallpaper was backed up: {backups:?}"
+        "forest.tar.gz",
+        &tar_gz(&[("forest.png", PNG_2X1), ("beach.png", PNG_2X1)]),
     );
 }
 
@@ -544,27 +549,10 @@ fn an_archive_holding_an_image_and_a_text_file_is_refused_as_another_widget() {
         fails_with(child, FailureKind::Install, MESSAGE);
         return;
     }
-    let sandbox = Sandbox::new();
-    let dir = install_package(&sandbox);
-    let before = snapshot(&dir);
-    let inode = std::fs::metadata(&dir).unwrap().ino();
-    sandbox.run_child(
+    fails_untouched(
         "an_archive_holding_an_image_and_a_text_file_is_refused_as_another_widget",
-        &start_store(
-            "forest.tar.gz",
-            tar_gz(&[("forest.png", PNG_2X1), ("README", b"a wallpaper pack\n")]),
-        ),
-    );
-    assert_eq!(
-        std::fs::metadata(&dir).unwrap().ino(),
-        inode,
-        "the directory was replaced"
-    );
-    assert_eq!(snapshot(&dir), before, "the directory changed");
-    let backups = backups_named(&sandbox, WALLPAPER_DIR);
-    assert!(
-        backups.is_empty(),
-        "the wallpaper was backed up: {backups:?}"
+        "forest.tar.gz",
+        &tar_gz(&[("forest.png", PNG_2X1), ("README", b"a wallpaper pack\n")]),
     );
 }
 
@@ -1001,24 +989,10 @@ fn an_image_whose_size_cannot_be_read_fails_before_any_backup() {
         );
         return;
     }
-    let sandbox = Sandbox::new();
-    let dir = install_package(&sandbox);
-    let before = snapshot(&dir);
-    let inode = std::fs::metadata(&dir).unwrap().ino();
-    sandbox.run_child(
+    fails_untouched(
         "an_image_whose_size_cannot_be_read_fails_before_any_backup",
-        &start_store("forest.png", CUT_PNG.to_vec()),
-    );
-    assert_eq!(
-        std::fs::metadata(&dir).unwrap().ino(),
-        inode,
-        "the directory was replaced"
-    );
-    assert_eq!(snapshot(&dir), before, "the directory changed");
-    let backups = backups_named(&sandbox, WALLPAPER_DIR);
-    assert!(
-        backups.is_empty(),
-        "the wallpaper was backed up: {backups:?}"
+        "forest.png",
+        CUT_PNG,
     );
 }
 
@@ -1035,24 +1009,10 @@ fn a_cut_png_under_an_undecodable_name_fails_at_its_pixel_size() {
         );
         return;
     }
-    let sandbox = Sandbox::new();
-    let dir = install_package(&sandbox);
-    let before = snapshot(&dir);
-    let inode = std::fs::metadata(&dir).unwrap().ino();
-    sandbox.run_child(
+    fails_untouched(
         "a_cut_png_under_an_undecodable_name_fails_at_its_pixel_size",
-        &start_store("%FF.png", CUT_PNG.to_vec()),
-    );
-    assert_eq!(
-        std::fs::metadata(&dir).unwrap().ino(),
-        inode,
-        "the directory was replaced"
-    );
-    assert_eq!(snapshot(&dir), before, "the directory changed");
-    let backups = backups_named(&sandbox, WALLPAPER_DIR);
-    assert!(
-        backups.is_empty(),
-        "the wallpaper was backed up: {backups:?}"
+        "%FF.png",
+        CUT_PNG,
     );
 }
 
@@ -1068,24 +1028,10 @@ fn a_cut_png_under_a_nameless_link_fails_at_its_pixel_size() {
         );
         return;
     }
-    let sandbox = Sandbox::new();
-    let dir = install_package(&sandbox);
-    let before = snapshot(&dir);
-    let inode = std::fs::metadata(&dir).unwrap().ino();
-    sandbox.run_child(
+    fails_untouched(
         "a_cut_png_under_a_nameless_link_fails_at_its_pixel_size",
-        &start_store("", CUT_PNG.to_vec()),
-    );
-    assert_eq!(
-        std::fs::metadata(&dir).unwrap().ino(),
-        inode,
-        "the directory was replaced"
-    );
-    assert_eq!(snapshot(&dir), before, "the directory changed");
-    let backups = backups_named(&sandbox, WALLPAPER_DIR);
-    assert!(
-        backups.is_empty(),
-        "the wallpaper was backed up: {backups:?}"
+        "",
+        CUT_PNG,
     );
 }
 
@@ -1102,30 +1048,16 @@ fn a_png_cut_before_its_size_under_a_nameless_link_fails_at_its_pixel_size() {
         );
         return;
     }
-    let sandbox = Sandbox::new();
-    let dir = install_package(&sandbox);
-    let before = snapshot(&dir);
-    let inode = std::fs::metadata(&dir).unwrap().ino();
-    sandbox.run_child(
+    fails_untouched(
         "a_png_cut_before_its_size_under_a_nameless_link_fails_at_its_pixel_size",
-        &start_store("", PNG_WITHOUT_SIZE.to_vec()),
-    );
-    assert_eq!(
-        std::fs::metadata(&dir).unwrap().ino(),
-        inode,
-        "the directory was replaced"
-    );
-    assert_eq!(snapshot(&dir), before, "the directory changed");
-    let backups = backups_named(&sandbox, WALLPAPER_DIR);
-    assert!(
-        backups.is_empty(),
-        "the wallpaper was backed up: {backups:?}"
+        "",
+        PNG_WITHOUT_SIZE,
     );
 }
 
-/// A WebP cut before its `WEBP` tag is too short for the size reader's matcher,
-/// so it opens with no raster signature: a link that names no file keeps the
-/// no-file-name failure.
+/// A WebP cut one byte short of its `WEBP` tag is too short for the size
+/// reader's matcher, so it opens with no signature the size reader matches: a
+/// link that names no file keeps the no-file-name failure.
 #[test]
 fn a_cut_webp_under_a_nameless_link_names_no_file() {
     if let Some(child) = common::child() {
@@ -1136,24 +1068,10 @@ fn a_cut_webp_under_a_nameless_link_names_no_file() {
         );
         return;
     }
-    let sandbox = Sandbox::new();
-    let dir = install_package(&sandbox);
-    let before = snapshot(&dir);
-    let inode = std::fs::metadata(&dir).unwrap().ino();
-    sandbox.run_child(
+    fails_untouched(
         "a_cut_webp_under_a_nameless_link_names_no_file",
-        &start_store("", CUT_WEBP.to_vec()),
-    );
-    assert_eq!(
-        std::fs::metadata(&dir).unwrap().ino(),
-        inode,
-        "the directory was replaced"
-    );
-    assert_eq!(snapshot(&dir), before, "the directory changed");
-    let backups = backups_named(&sandbox, WALLPAPER_DIR);
-    assert!(
-        backups.is_empty(),
-        "the wallpaper was backed up: {backups:?}"
+        "",
+        CUT_WEBP,
     );
 }
 
@@ -1170,24 +1088,10 @@ fn a_jpeg_start_under_a_nameless_link_fails_at_its_pixel_size() {
         );
         return;
     }
-    let sandbox = Sandbox::new();
-    let dir = install_package(&sandbox);
-    let before = snapshot(&dir);
-    let inode = std::fs::metadata(&dir).unwrap().ino();
-    sandbox.run_child(
+    fails_untouched(
         "a_jpeg_start_under_a_nameless_link_fails_at_its_pixel_size",
-        &start_store("", JPEG_START.to_vec()),
-    );
-    assert_eq!(
-        std::fs::metadata(&dir).unwrap().ino(),
-        inode,
-        "the directory was replaced"
-    );
-    assert_eq!(snapshot(&dir), before, "the directory changed");
-    let backups = backups_named(&sandbox, WALLPAPER_DIR);
-    assert!(
-        backups.is_empty(),
-        "the wallpaper was backed up: {backups:?}"
+        "",
+        JPEG_START,
     );
 }
 
@@ -1204,24 +1108,10 @@ fn a_package_directory_served_an_unknown_image_fails_at_its_pixel_size() {
         );
         return;
     }
-    let sandbox = Sandbox::new();
-    let dir = install_package(&sandbox);
-    let before = snapshot(&dir);
-    let inode = std::fs::metadata(&dir).unwrap().ino();
-    sandbox.run_child(
+    fails_untouched(
         "a_package_directory_served_an_unknown_image_fails_at_its_pixel_size",
-        &start_store("forest.png", SVG.to_vec()),
-    );
-    assert_eq!(
-        std::fs::metadata(&dir).unwrap().ino(),
-        inode,
-        "the directory was replaced"
-    );
-    assert_eq!(snapshot(&dir), before, "the directory changed");
-    let backups = backups_named(&sandbox, WALLPAPER_DIR);
-    assert!(
-        backups.is_empty(),
-        "the wallpaper was backed up: {backups:?}"
+        "forest.png",
+        SVG,
     );
 }
 
@@ -1395,24 +1285,26 @@ fn a_nameless_svg_for_a_package_names_no_file() {
         );
         return;
     }
-    let sandbox = Sandbox::new();
-    let dir = install_package(&sandbox);
-    let before = snapshot(&dir);
-    let inode = std::fs::metadata(&dir).unwrap().ino();
-    sandbox.run_child(
-        "a_nameless_svg_for_a_package_names_no_file",
-        &start_store("", SVG.to_vec()),
-    );
-    assert_eq!(
-        std::fs::metadata(&dir).unwrap().ino(),
-        inode,
-        "the directory was replaced"
-    );
-    assert_eq!(snapshot(&dir), before, "the directory changed");
-    let backups = backups_named(&sandbox, WALLPAPER_DIR);
-    assert!(
-        backups.is_empty(),
-        "the wallpaper was backed up: {backups:?}"
+    fails_untouched("a_nameless_svg_for_a_package_names_no_file", "", SVG);
+}
+
+/// An SVG served under a name whose escapes do not decode to UTF-8 names no
+/// file either: an SVG has no pixel size to name it by, so the package keeps the
+/// no-file-name failure for that name.
+#[test]
+fn a_package_svg_under_an_undecodable_png_name_names_no_file() {
+    if let Some(child) = common::child() {
+        fails_with(
+            child,
+            FailureKind::Install,
+            "downloaded image has no file name to put in the wallpaper folder (\"%FF.png\")",
+        );
+        return;
+    }
+    fails_untouched(
+        "a_package_svg_under_an_undecodable_png_name_names_no_file",
+        "%FF.png",
+        SVG,
     );
 }
 
@@ -1429,24 +1321,10 @@ fn a_tiny_svg_under_a_nameless_link_names_no_file() {
         );
         return;
     }
-    let sandbox = Sandbox::new();
-    let dir = install_package(&sandbox);
-    let before = snapshot(&dir);
-    let inode = std::fs::metadata(&dir).unwrap().ino();
-    sandbox.run_child(
+    fails_untouched(
         "a_tiny_svg_under_a_nameless_link_names_no_file",
-        &start_store("", TINY_SVG.to_vec()),
-    );
-    assert_eq!(
-        std::fs::metadata(&dir).unwrap().ino(),
-        inode,
-        "the directory was replaced"
-    );
-    assert_eq!(snapshot(&dir), before, "the directory changed");
-    let backups = backups_named(&sandbox, WALLPAPER_DIR);
-    assert!(
-        backups.is_empty(),
-        "the wallpaper was backed up: {backups:?}"
+        "",
+        TINY_SVG,
     );
 }
 
@@ -1463,30 +1341,16 @@ fn a_tiny_svg_under_an_undecodable_name_names_no_file() {
         );
         return;
     }
-    let sandbox = Sandbox::new();
-    let dir = install_package(&sandbox);
-    let before = snapshot(&dir);
-    let inode = std::fs::metadata(&dir).unwrap().ino();
-    sandbox.run_child(
+    fails_untouched(
         "a_tiny_svg_under_an_undecodable_name_names_no_file",
-        &start_store("%FF.svg", TINY_SVG.to_vec()),
-    );
-    assert_eq!(
-        std::fs::metadata(&dir).unwrap().ino(),
-        inode,
-        "the directory was replaced"
-    );
-    assert_eq!(snapshot(&dir), before, "the directory changed");
-    let backups = backups_named(&sandbox, WALLPAPER_DIR);
-    assert!(
-        backups.is_empty(),
-        "the wallpaper was backed up: {backups:?}"
+        "%FF.svg",
+        TINY_SVG,
     );
 }
 
 /// A short body that opens with no raster signature and a usable name fails at
-/// the pixel size, naming that name: a .png name cannot make the body an SVG,
-/// so the name decides nothing here.
+/// the pixel size, naming that name: a .png name says the image is no SVG, so
+/// the line names the header's failure.
 #[test]
 fn a_tiny_svg_under_a_png_name_fails_at_its_pixel_size() {
     if let Some(child) = common::child() {
@@ -1497,24 +1361,10 @@ fn a_tiny_svg_under_a_png_name_fails_at_its_pixel_size() {
         );
         return;
     }
-    let sandbox = Sandbox::new();
-    let dir = install_package(&sandbox);
-    let before = snapshot(&dir);
-    let inode = std::fs::metadata(&dir).unwrap().ino();
-    sandbox.run_child(
+    fails_untouched(
         "a_tiny_svg_under_a_png_name_fails_at_its_pixel_size",
-        &start_store("forest.png", TINY_SVG.to_vec()),
-    );
-    assert_eq!(
-        std::fs::metadata(&dir).unwrap().ino(),
-        inode,
-        "the directory was replaced"
-    );
-    assert_eq!(snapshot(&dir), before, "the directory changed");
-    let backups = backups_named(&sandbox, WALLPAPER_DIR);
-    assert!(
-        backups.is_empty(),
-        "the wallpaper was backed up: {backups:?}"
+        "forest.png",
+        TINY_SVG,
     );
 }
 
