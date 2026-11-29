@@ -723,6 +723,25 @@ fn desktop_entry_plugin_id(content: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The plugin id `kpackagetool6` addresses a package by: `metadata.json`'s
+/// `KPlugin.Id` alone when the package holds a regular `metadata.json`
+/// (`kpackagetool6` reads that file alone), `metadata.desktop`'s
+/// `X-KDE-PluginInfo-Name` otherwise.
+///
+/// A `metadata.json` naming no id leaves the tool with the name `metadata`,
+/// which is no component this module matched (measured 2026-11-29 on
+/// `kpackagetool6` 2.0: `-u` of such a package exits 4 `Package plugin id not
+/// specified` after deleting an installed `<type dir>/metadata` whose own
+/// json names a `KPackageStructure`; one without it draws `Plugin metadata is
+/// not installed.`, exit 2, and survives).
+fn kpackagetool_plugin_id(package_dir: &Path) -> Option<String> {
+    if is_regular_file(&package_dir.join("metadata.json")) {
+        json_plugin_id(package_dir)
+    } else {
+        desktop_plugin_id(package_dir)
+    }
+}
+
 /// Refuses a package root whose metadata entries are not regular files.
 ///
 /// kpackagetool6 follows a symlinked `metadata.json` and installs whatever id
@@ -1318,10 +1337,10 @@ fn kpackagetool_failure(output: &std::process::Output) -> ComponentFailure {
 /// other failure is reported with the tool's own output, so a failed update is
 /// never turned into a remove and reinstall. Nothing is removed with `-r`.
 ///
-/// A package whose plugin id this module cannot read keeps the tool's failure
-/// on that answer instead of being copied over the tree. [`prepare_package`]
-/// refuses such a package before any install starts, so no update reaches
-/// that guard: it is defence in depth for a caller that skips the preparation.
+/// A package with no plugin id for the tool keeps the tool's failure on that
+/// answer instead of being copied over the tree. [`prepare_package`] refuses
+/// such a package before any install starts, so no update reaches that guard:
+/// it is defence in depth for a caller that skips the preparation.
 #[expect(
     clippy::unnecessary_debug_formatting,
     reason = "the component path is store-controlled: Display prints a newline in it raw"
@@ -1355,7 +1374,7 @@ fn install_via_kpackagetool(
             || String::from_utf8_lossy(&output.stdout).contains("is not installed"));
     // An id-less package draws the same answer, but it is one kpackagetool
     // refuses to install at all, so it stays a failure.
-    if !not_installed || plugin_id(package_dir).is_none() {
+    if !not_installed || kpackagetool_plugin_id(package_dir).is_none() {
         return Err(kpackagetool_failure(&output));
     }
 
@@ -1374,8 +1393,8 @@ fn install_via_kpackagetool(
 }
 
 /// Finds a package's root in an extracted tree, patches its metadata for the
-/// new version, and refuses a package whose plugin id this module cannot read,
-/// the id `kpackagetool6` addresses a package by.
+/// new version, and refuses a package `kpackagetool6` reads no plugin id for,
+/// the id it addresses a package by.
 ///
 /// The caller decides what a refusal means: a type without a direct fallback
 /// fails the update there, before its install slot is taken; a type with one
@@ -1409,11 +1428,12 @@ pub(super) fn prepare_package(
     }
 
     // kpackagetool6 addresses a package by the id it reads from the package's
-    // own metadata, and this module decides backup, registry and the version
-    // check for the installed component it matched. A package whose id this
-    // module cannot read would leave those two addresses apart, so it is
-    // refused here, where no step has written the component.
-    if plugin_id(&package_dir).is_none() {
+    // own metadata, reading `metadata.json` alone when the package holds one,
+    // and this module decides backup, registry and the version check for the
+    // installed component it matched. A package with no id for the tool would
+    // leave those two addresses apart, so it is refused here, where no step
+    // has written the component.
+    if kpackagetool_plugin_id(&package_dir).is_none() {
         return Err(unreadable_metadata(&package_dir).unwrap_or_else(|| {
             install_failure(
                 "the package records no plugin id, which kpackagetool6 needs to install it",
@@ -1434,7 +1454,7 @@ pub(super) fn install_prepared_package(
     package_dir: &Path,
     component: &InstalledComponent,
 ) -> Result<(), ComponentFailure> {
-    if let Some(package_id) = plugin_id(package_dir)
+    if let Some(package_id) = kpackagetool_plugin_id(package_dir)
         && package_id != component.directory_name
     {
         log::info!(
@@ -5197,6 +5217,125 @@ exec sleep 30
             refusal.message,
             "the package records no plugin id, which kpackagetool6 needs to install it"
         );
+    }
+
+    /// A readable `metadata.json` naming no `KPlugin.Id` beside a
+    /// `metadata.desktop` naming the installed id: `kpackagetool6` reads the
+    /// json alone and addresses such a package as `metadata` (measured
+    /// 2026-11-29 on 2.0: `-u` exits 4 `Package plugin id not specified`
+    /// after deleting an installed `<type dir>/metadata` whose json names a
+    /// `KPackageStructure`), so the package is refused as id-less however the
+    /// desktop reads.
+    #[test]
+    fn a_readable_id_less_json_beside_a_desktop_id_is_refused_as_id_less() {
+        for body in [
+            r#"{"KPlugin": {"Name": "No Id"}}"#,
+            r#"{"KPlugin": {"Id": ""}}"#,
+            r#"{"KPlugin": "not an object"}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let extract = dir.path().join("extract");
+            let package = extract.join("org.test.style");
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(package.join("metadata.json"), body).unwrap();
+            std::fs::write(
+                package.join("metadata.desktop"),
+                "[Desktop Entry]\nX-KDE-PluginInfo-Name=org.test.style\n",
+            )
+            .unwrap();
+            let installed = dir.path().join("installed");
+            std::fs::create_dir_all(&installed).unwrap();
+            let component =
+                theme_component(&installed, "org.test.style", ComponentType::PlasmaStyle);
+
+            let refusal = prepare_package(&extract, &component, "2.0").unwrap_err();
+
+            assert_eq!(refusal.kind, FailureKind::Install, "{body}");
+            assert_eq!(
+                refusal.message,
+                "the package records no plugin id, which kpackagetool6 needs to install it",
+                "{body}"
+            );
+        }
+    }
+
+    /// A package that holds no `metadata.json` is addressed by the
+    /// `metadata.desktop` id, which this module reads for it too: it prepares
+    /// for the tool.
+    #[test]
+    fn a_desktop_only_package_prepares_for_the_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let extract = dir.path().join("extract");
+        let package = extract.join("org.test.style");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("metadata.desktop"),
+            "[Desktop Entry]\nX-KDE-PluginInfo-Name=org.test.style\n",
+        )
+        .unwrap();
+        let installed = dir.path().join("installed");
+        std::fs::create_dir_all(&installed).unwrap();
+        let component = theme_component(&installed, "org.test.style", ComponentType::PlasmaStyle);
+
+        let prepared = prepare_package(&extract, &component, "2.0").unwrap();
+
+        assert_eq!(prepared, package);
+    }
+
+    /// A package whose only metadata is a readable `metadata.desktop` naming
+    /// no plugin id: the tool has no id to address it by either, so the
+    /// package is refused as id-less.
+    #[test]
+    fn a_desktop_only_package_naming_no_id_is_refused_as_id_less() {
+        let dir = tempfile::tempdir().unwrap();
+        let extract = dir.path().join("extract");
+        let package = extract.join("org.test.style");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("metadata.desktop"),
+            "[Desktop Entry]\nName=Nameless\n",
+        )
+        .unwrap();
+        let installed = dir.path().join("installed");
+        std::fs::create_dir_all(&installed).unwrap();
+        let component = theme_component(&installed, "org.test.style", ComponentType::PlasmaStyle);
+
+        let refusal = prepare_package(&extract, &component, "2.0").unwrap_err();
+
+        assert_eq!(refusal.kind, FailureKind::Install);
+        assert_eq!(
+            refusal.message,
+            "the package records no plugin id, which kpackagetool6 needs to install it"
+        );
+    }
+
+    /// A readable `metadata.json` naming the id keeps the tool route beside a
+    /// `metadata.desktop` naming another one: `kpackagetool6` reads the json
+    /// alone (measured 2026-11-29 on 2.0: it upgraded the json's id and left
+    /// the desktop's component untouched).
+    #[test]
+    fn a_json_id_beside_another_desktop_id_prepares_for_the_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let extract = dir.path().join("extract");
+        let package = extract.join("org.test.style");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("metadata.json"),
+            r#"{"KPlugin": {"Id": "org.test.style"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("metadata.desktop"),
+            "[Desktop Entry]\nX-KDE-PluginInfo-Name=org.test.other\n",
+        )
+        .unwrap();
+        let installed = dir.path().join("installed");
+        std::fs::create_dir_all(&installed).unwrap();
+        let component = theme_component(&installed, "org.test.style", ComponentType::PlasmaStyle);
+
+        let prepared = prepare_package(&extract, &component, "2.0").unwrap();
+
+        assert_eq!(prepared, package);
     }
 
     /// An over-cap `metadata.json` is refused naming the cap, before the

@@ -489,6 +489,77 @@ fn an_id_less_fallback_package_installs_directly_without_the_tool() {
     );
 }
 
+/// A PlasmaStyle (a type with a direct fallback) whose package holds a
+/// readable `metadata.json` naming no plugin id beside a `metadata.desktop`
+/// naming the installed id: the package route is one `kpackagetool6` reads
+/// the json alone for, so it never runs and the direct install lands.
+#[test]
+fn a_mixed_id_less_fallback_package_installs_directly_without_the_tool() {
+    if let Some(child) = common::child() {
+        let result = update(&config(&child.store_url), &Quiet).unwrap();
+        assert!(result.failed.is_empty(), "{result:?}");
+        child.done();
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let style = sandbox
+        .data_home()
+        .join("plasma/desktoptheme/org.fake.style");
+    std::fs::create_dir_all(&style).unwrap();
+    std::fs::write(
+        style.join("metadata.json"),
+        r#"{"KPlugin": {"Name": "Mixed Style", "Id": "org.fake.style", "Version": "1.0"}}"#,
+    )
+    .unwrap();
+    common::write_registry(
+        &sandbox,
+        "plasma-themes.knsregistry",
+        STYLE_CATEGORY,
+        "Mixed Style",
+        "1.0",
+        &format!("{}/metadata.json", style.display()),
+        Some(424_249),
+    );
+    let tool_marker = sandbox.tmp_dir().join("kpackagetool-ran");
+    sandbox.fake_tool(
+        "kpackagetool6",
+        &format!("printf 'ran\\n' > '{}'\nexit 0\n", tool_marker.display()),
+    );
+    let store = FakeStore::start(Listing {
+        extras: vec![common::ExtraEntry {
+            id: 424_249,
+            name: "Mixed Style",
+            type_id: STYLE_CATEGORY,
+            version: "2.0",
+            files: &[
+                (
+                    "metadata.json",
+                    r#"{"KPlugin": {"Name": "Mixed Style", "Version": "2.0"}}"#,
+                ),
+                (
+                    "metadata.desktop",
+                    "[Desktop Entry]\nX-KDE-PluginInfo-Name=org.fake.style\n",
+                ),
+                ("colors/colors", "new-colors"),
+            ],
+        }],
+        ..Listing::default()
+    });
+    sandbox.run_child(
+        "a_mixed_id_less_fallback_package_installs_directly_without_the_tool",
+        store.url(),
+    );
+    assert_eq!(
+        std::fs::read_to_string(style.join("colors/colors")).unwrap(),
+        "new-colors",
+        "the direct install did not run"
+    );
+    assert!(
+        !tool_marker.exists(),
+        "kpackagetool6 ran for a package it cannot address"
+    );
+}
+
 /// An over-cap `metadata.desktop` names the id only `kpackagetool6` could
 /// read; with no readable id against an installed component that has one, the
 /// package is refused before the slot: no backup is taken, the widget is
@@ -529,6 +600,79 @@ fn an_over_cap_desktop_package_takes_no_backup_and_restores_nothing() {
     assert!(
         !tool_marker.exists(),
         "kpackagetool6 ran for a package it cannot address"
+    );
+}
+
+/// A widget package whose readable `metadata.json` names no plugin id beside
+/// a `metadata.desktop` naming the installed id: `kpackagetool6` reads the
+/// json alone and addresses such a package as `metadata` (measured 2026-11-29
+/// on 2.0: `-u` exits 4 after deleting an installed `<type dir>/metadata`
+/// whose json names a `KPackageStructure`). The fake tool here does that
+/// deletion when it runs, so the sibling assertions below fail whenever the
+/// package reaches it. The package is refused before the slot: no tool run,
+/// no backup, both trees untouched.
+#[test]
+fn a_mixed_id_less_package_takes_no_backup_and_leaves_the_metadata_sibling() {
+    if let Some(child) = common::child() {
+        assert_one_failure(child, FailureKind::Install, Some("records no plugin id"));
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let inode = install_widget(&sandbox);
+    let sibling = sandbox.data_home().join("plasma/plasmoids/metadata");
+    std::fs::create_dir_all(&sibling).unwrap();
+    let sibling_metadata = r#"{"KPackageStructure": "Plasma/Applet", "KPlugin": {"Name": "Id Less Widget", "Version": "1.0"}}"#;
+    std::fs::write(sibling.join("metadata.json"), sibling_metadata).unwrap();
+    std::fs::write(sibling.join(KEPT_FILE), KEPT_CONTENT).unwrap();
+    let sibling_inode = std::fs::metadata(&sibling).unwrap().ino();
+    let tool_marker = sandbox.tmp_dir().join("kpackagetool-ran");
+    sandbox.fake_tool(
+        "kpackagetool6",
+        &format!(
+            "printf 'ran\\n' > '{}'\nrm -rf '{}'\necho 'Error: Package plugin id not specified' >&2\nexit 4\n",
+            tool_marker.display(),
+            sibling.display()
+        ),
+    );
+    let archive = common::files_archive(&[
+        (
+            "org.fake.widget/metadata.json",
+            r#"{"KPackageStructure":"Plasma/Applet","KPlugin":{"Name":"Fake Widget","Version":"2.0"}}"#,
+        ),
+        (
+            "org.fake.widget/metadata.desktop",
+            "[Desktop Entry]\nX-KDE-PluginInfo-Name=org.fake.widget\n",
+        ),
+    ]);
+    let download: &'static [u8] = Box::leak(archive.into_boxed_slice());
+    let store = FakeStore::start(Listing {
+        widget: Some(store_widget()),
+        widget_download: Some(download),
+        ..Listing::default()
+    });
+    sandbox.run_child(
+        "a_mixed_id_less_package_takes_no_backup_and_leaves_the_metadata_sibling",
+        store.url(),
+    );
+    assert_untouched(&sandbox, inode);
+    assert!(
+        !tool_marker.exists(),
+        "kpackagetool6 ran for a package it cannot address"
+    );
+    assert_eq!(
+        std::fs::metadata(&sibling).unwrap().ino(),
+        sibling_inode,
+        "the metadata sibling's directory was replaced"
+    );
+    assert_eq!(
+        std::fs::read_to_string(sibling.join(KEPT_FILE)).unwrap(),
+        KEPT_CONTENT,
+        "the metadata sibling's file is gone"
+    );
+    assert_eq!(
+        std::fs::read_to_string(sibling.join("metadata.json")).unwrap(),
+        sibling_metadata,
+        "the metadata sibling's metadata.json is rewritten"
     );
 }
 
