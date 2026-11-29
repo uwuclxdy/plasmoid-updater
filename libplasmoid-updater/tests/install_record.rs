@@ -446,51 +446,56 @@ impl Outcome {
 
 // --- expected lines ---
 
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the run quotes this path in its debug form"
+)]
 fn row1_parts(record: &Path) -> (String, &'static str) {
     (
-        format!(
-            "removing the unusable install record {}: ",
-            record.display()
-        ),
+        format!("removing the unusable install record {record:?}: "),
         "; nothing is restored from it",
     )
 }
 
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the run quotes these paths in their debug form"
+)]
 fn row5_parts(dest: &Path, backup: &Path) -> (String, &'static str) {
     (
-        format!(
-            "failed to restore {} from its backup {} (",
-            dest.display(),
-            backup.display()
-        ),
+        format!("failed to restore {dest:?} from its backup {backup:?} ("),
         "); its install record stays, so the next run tries again",
     )
 }
 
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the run quotes this path in its debug form"
+)]
 fn row6_parts(record: &Path) -> (String, &'static str) {
     (
-        format!(
-            "keeping the install record {} and restoring nothing: ",
-            record.display()
-        ),
+        format!("keeping the install record {record:?} and restoring nothing: "),
         "; check the component, then delete that record to update it",
     )
 }
 
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the run quotes these paths in their debug form"
+)]
 fn row7(dest: &Path, backup: &Path) -> String {
     format!(
-        "{}: the backup {} an interrupted install recorded is gone; `update` reinstalls it",
-        dest.display(),
-        backup.display()
+        "{dest:?}: the backup {backup:?} an interrupted install recorded is gone; `update` reinstalls it"
     )
 }
 
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the run quotes these paths in their debug form"
+)]
 fn row8(dest: &Path, backup: &Path, record: &Path) -> String {
     format!(
-        "{}: the backup {} an interrupted install recorded is gone, and this run offers no update for it; reinstall it, then delete {}",
-        dest.display(),
-        backup.display(),
-        record.display()
+        "{dest:?}: the backup {backup:?} an interrupted install recorded is gone, and this run offers no update for it; reinstall it, then delete {record:?}"
     )
 }
 
@@ -1316,9 +1321,7 @@ fn a_record_missing_from_a_site_that_cannot_be_listed_holds_none() {
         assert_eq!(
             warnings(),
             [format!(
-                "cannot read the install records in {} ({}), so this run deletes no old backup",
-                site.display(),
-                error
+                "cannot read the install records in {site:?} ({error}), so this run deletes no old backup"
             )]
         );
         assert!(!record.exists(), "the update left its record behind");
@@ -1667,9 +1670,7 @@ fn an_unlistable_site_dir_is_reported_and_retention_spares_every_backup() {
         assert_eq!(
             warnings(),
             [format!(
-                "cannot read the install records in {} ({}), so this run deletes no old backup",
-                site.display(),
-                error
+                "cannot read the install records in {site:?} ({error}), so this run deletes no old backup"
             )]
         );
         child.done();
@@ -1726,7 +1727,7 @@ fn a_site_readable_again_before_retention_still_spares_every_backup() {
             .into_iter()
             .filter(|line| line.starts_with("cannot read the install records in "))
             .collect();
-        let head = format!("cannot read the install records in {} (", site.display());
+        let head = format!("cannot read the install records in {site:?} (");
         assert!(
             warning.len() == 1
                 && has_parts(&warning[0], &(head, "), so this run deletes no old backup")),
@@ -1800,9 +1801,7 @@ fn a_check_that_could_not_read_a_site_spares_a_later_installs_retention() {
         assert_eq!(
             warning,
             [format!(
-                "cannot read the install records in {} ({}), so this run deletes no old backup",
-                site.display(),
-                error
+                "cannot read the install records in {site:?} ({error}), so this run deletes no old backup"
             )]
         );
         child.done();
@@ -2528,7 +2527,7 @@ fn a_record_that_cannot_be_removed_after_the_install_refuses_it() {
         assert!(record.exists(), "the refused component lost its record");
         assert_eq!(warnings().len(), 1, "{:?}", warnings());
         assert!(
-            warnings()[0].starts_with(&format!("failed to remove {}: ", record.display())),
+            warnings()[0].starts_with(&format!("failed to remove {record:?}: ")),
             "{:?}",
             warnings()
         );

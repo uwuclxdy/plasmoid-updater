@@ -297,6 +297,10 @@ enum Unpacked {
 /// the only thing its archive holds, is rebuilt here around that image (see
 /// [`install::rebuild_wallpaper_dir`]): the installed shape decides, so the
 /// update lands on the path the desktop config and the install record name.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the download path is store-controlled: Display prints a newline in it raw"
+)]
 fn unpack_download(
     downloaded_path: &Path,
     served_name: Result<&str, &str>,
@@ -352,11 +356,7 @@ fn unpack_download(
     // The archive is spent either way; removing it now frees its space while
     // the extracted tree waits for the install slot.
     if let Err(e) = fs::remove_file(downloaded_path) {
-        log::debug!(
-            target: "cleanup",
-            "failed to remove {}: {e}",
-            downloaded_path.display()
-        );
+        log::debug!(target: "cleanup", "failed to remove {downloaded_path:?}: {e}");
     }
     extracted?;
 
@@ -586,16 +586,20 @@ fn verify_installed_version_trusting(
     if verified {
         log::debug!(
             target: "verify",
-            "{}: version {} confirmed",
-            component.name, expected,
+            "{:?}: version {expected:?} confirmed",
+            component.name,
+        );
+    } else if let Some(found) = actual.as_deref() {
+        log::warn!(
+            target: "verify",
+            "{:?}: expected version {expected:?}, found {found:?}",
+            component.name,
         );
     } else {
         log::warn!(
             target: "verify",
-            "{:?}: expected version {:?}, found {}",
+            "{:?}: expected version {expected:?}, found (unreadable)",
             component.name,
-            expected,
-            actual.as_deref().unwrap_or("(unreadable)"),
         );
     }
 
@@ -668,6 +672,10 @@ fn read_installed_version_trusting(
 /// A tool that survived the kill keeps the tree open; restoring over it would
 /// mix the old and new trees under a writer, so the failure stands, names the
 /// backup to restore from, and leaves it for the next run.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the backup path is store-controlled: Display prints a newline in it raw"
+)]
 fn handle_installation_failure(
     backup_path: &Path,
     component: &InstalledComponent,
@@ -677,9 +685,8 @@ fn handle_installation_failure(
     if original_error.process_may_still_run {
         log::error!(
             target: "restore",
-            "not restoring {:?}: a process the failed install started may still be writing it; the backup is at {}",
-            component.name,
-            backup_path.display()
+            "not restoring {:?}: a process the failed install started may still be writing it; the backup is at {backup_path:?}",
+            component.name
         );
         return Err(ComponentFailure::new(
             FailureKind::Install,
@@ -714,7 +721,7 @@ fn handle_installation_failure(
 mod tests {
     use super::install::tests::{run_child, write_script};
     use super::*;
-    use crate::testutil::logs::captured_logs_while;
+    use crate::testutil::logs::{captured_logs_while, naming};
     use crate::types::ComponentType;
 
     fn color_scheme(path: &Path) -> InstalledComponent {
@@ -1839,5 +1846,125 @@ exit 0
                 .any(|line| line.contains("expected version 2.0\nWARN verify-version")),
             "a raw store version reached a log line: {lines:?}"
         );
+    }
+
+    #[test]
+    fn a_confirmed_version_line_escapes_the_name_and_the_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("installed");
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(
+            installed.join("metadata.json"),
+            r#"{"KPlugin": {"Version": "2.0\nDEBUG m-confirmed-version"}}"#,
+        )
+        .unwrap();
+        let mut update = widget_update(installed, "2.0\nDEBUG m-confirmed-version");
+        update.installed.name = "Forged\nDEBUG m-confirmed-name".to_string();
+
+        let lines = captured_logs_while(|| {
+            let outcome = verify_installed_version_trusting(
+                &update,
+                &[],
+                &dir.path().join("knewstuff3"),
+                |_| false,
+            );
+            assert!(outcome.verified);
+        });
+
+        assert_eq!(
+            naming(&lines, "DEBUG m-confirmed"),
+            [
+                "verify: \"Forged\\nDEBUG m-confirmed-name\": version \"2.0\\nDEBUG m-confirmed-version\" confirmed"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_version_mismatch_line_escapes_the_version_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("installed");
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(
+            installed.join("metadata.json"),
+            r#"{"KPlugin": {"Version": "1.0\nWARN m-found"}}"#,
+        )
+        .unwrap();
+        let update = widget_update(installed, "2.0");
+
+        let lines = captured_logs_while(|| {
+            drop(verify_installed_version_trusting(
+                &update,
+                &[],
+                &dir.path().join("knewstuff3"),
+                |_| false,
+            ));
+        });
+
+        assert_eq!(
+            naming(&lines, "WARN m-found"),
+            ["verify: \"Fake Widget\": expected version \"2.0\", found \"1.0\\nWARN m-found\""]
+        );
+    }
+
+    #[test]
+    fn a_kept_backup_line_escapes_its_path() {
+        let root = tempfile::tempdir().unwrap();
+        let backup = root.path().join("forged\nERROR m-kept");
+        std::fs::write(&backup, b"old").unwrap();
+        let target = root.path().join("target");
+        std::fs::write(&target, b"new").unwrap();
+        let component = color_scheme(&target);
+        let mut failure = ComponentFailure::new(FailureKind::Install, "the tool timed out");
+        failure.process_may_still_run = true;
+        let slot = InstallSlot::new();
+
+        let lines = captured_logs_while(|| {
+            drop(handle_installation_failure(
+                &backup,
+                &component,
+                &failure,
+                &slot.acquire(),
+            ));
+        });
+
+        let expected = format!(
+            "restore: not restoring \"Fake Scheme\": a process the failed install started may still be writing it; the backup is at \"{}/forged\\nERROR m-kept\"",
+            root.path().display()
+        );
+        assert_eq!(naming(&lines, "ERROR m-kept"), [&expected]);
+    }
+
+    #[test]
+    fn a_spent_archive_that_cannot_be_removed_line_escapes_its_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if privilege::is_root() {
+            return; // root unlinks out of a 0o555 directory too
+        }
+        let root = tempfile::tempdir().unwrap();
+        let held = root.path().join("forged\nDEBUG m-archive");
+        std::fs::create_dir_all(&held).unwrap();
+        let archive = tar_holding(&held, "ustar", "Scheme.colors", "[Colors:View]\n");
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let temp = root.path().join("work");
+        std::fs::create_dir_all(&temp).unwrap();
+        let component = color_scheme(&root.path().join("FakeScheme.colors"));
+
+        let lines = captured_logs_while(|| {
+            drop(unpack_download(
+                &archive,
+                Ok("download"),
+                &component,
+                "2.0",
+                &temp,
+            ));
+        });
+
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let expected = format!(
+            "cleanup: failed to remove \"{}/forged\\nDEBUG m-archive/package\": Permission denied (os error 13)",
+            root.path().display()
+        );
+        assert_eq!(naming(&lines, "DEBUG m-archive"), [&expected]);
     }
 }

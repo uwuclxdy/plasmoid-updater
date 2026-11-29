@@ -275,6 +275,10 @@ fn untrusted_base_failure(base: &Path) -> ComponentFailure {
     )
 }
 
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the component path is store-controlled: Display prints a newline in it raw"
+)]
 fn backup_component_in(
     base: &Path,
     component: &InstalledComponent,
@@ -284,9 +288,9 @@ fn backup_component_in(
         Ok(false) => {
             log::debug!(
                 target: "backup",
-                "nothing to back up for {}: {}",
+                "nothing to back up for {:?}: {:?}",
                 component.name,
-                component.path.display(),
+                component.path,
             );
             return Ok(None);
         }
@@ -320,8 +324,7 @@ fn backup_component_in(
                 Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(remove_error) => log::warn!(
                     target: "backup",
-                    "failed to remove partial backup {}: {remove_error}",
-                    backup_path.display()
+                    "failed to remove partial backup {backup_path:?}: {remove_error}"
                 ),
             }
             remove_empty_backup_dirs(&backup_path, system);
@@ -454,6 +457,10 @@ fn remove_backup_file(path: &Path, system: bool) -> std::io::Result<()> {
 
 /// Removes a backup left half-written by a failed copy, so a later restore
 /// cannot pick it up as a whole tree.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the backup path is store-controlled: Display prints a newline in it raw"
+)]
 fn remove_partial_backup(backup_path: &Path, system: bool) {
     let removal = if system {
         privilege::remove_dir_all_as_root(backup_path)
@@ -464,8 +471,7 @@ fn remove_partial_backup(backup_path: &Path, system: bool) {
     if let Err(e) = removal {
         log::warn!(
             target: "backup",
-            "failed to remove partial backup {}: {}",
-            backup_path.display(),
+            "failed to remove partial backup {backup_path:?}: {}",
             e.message
         );
         return;
@@ -622,6 +628,10 @@ fn user_backup_dirs(base: &Path, type_subdir: &str) -> Vec<PathBuf> {
 /// The timestamp directories under a system backups base that hold a backup
 /// of `type_subdir`, listed as root: the base is root-owned, and a `0700` one
 /// is not listable by the user the run acts as.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the backup base is quoted as data: Display prints a newline in it raw"
+)]
 fn system_backup_dirs(base: &Path, type_subdir: &str) -> Vec<PathBuf> {
     if privilege::is_root() {
         return user_backup_dirs(base, type_subdir);
@@ -647,8 +657,7 @@ fn system_backup_dirs(base: &Path, type_subdir: &str) -> Vec<PathBuf> {
         Err(e) => {
             log::warn!(
                 target: "backup",
-                "could not list the system backups under {}: {}",
-                base.display(),
+                "could not list the system backups under {base:?}: {}",
                 e.message
             );
             Vec::new()
@@ -709,6 +718,10 @@ fn cleanup_old_backups_in(
     }
 }
 
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the backup path is quoted as data: Display prints a newline in it raw"
+)]
 fn remove_backup(path: &Path, type_subdir: &str, system: bool) {
     let type_path = path.join(type_subdir);
     let removal = if system {
@@ -720,8 +733,7 @@ fn remove_backup(path: &Path, type_subdir: &str, system: bool) {
     if let Err(e) = removal {
         log::warn!(
             target: "backup",
-            "failed to remove old backup {}: {}",
-            type_path.display(),
+            "failed to remove old backup {type_path:?}: {}",
             e.message
         );
     }
@@ -1871,6 +1883,115 @@ pub(in crate::installer) mod tests {
             output,
             log,
         }
+    }
+
+    #[test]
+    fn a_missing_component_line_escapes_its_name_and_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("forged\nDEBUG b-missing-path");
+        let component = InstalledComponent::new(
+            "Forged\nDEBUG b-missing-name",
+            "forged",
+            ComponentType::ColorScheme,
+            &path,
+        );
+
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            assert!(matches!(
+                backup_component_in(&dir.path().join("base"), &component),
+                Ok(None)
+            ));
+        });
+
+        let expected = format!(
+            "backup: nothing to back up for \"Forged\\nDEBUG b-missing-name\": \"{}/forged\\nDEBUG b-missing-path\"",
+            dir.path().display()
+        );
+        let named: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("DEBUG b-missing"))
+            .collect();
+        assert_eq!(named, [&expected]);
+    }
+
+    /// A system backup whose cleanup fails names each path it could not
+    /// remove; the fake `sudo` runs `mkdir`/`rmdir` and refuses the rest, so
+    /// the failure text carries none of the paths.
+    #[test]
+    fn the_system_backup_cleanup_lines_escape_their_paths() {
+        const TEST: &str = "the_system_backup_cleanup_lines_escape_their_paths";
+        if crate::installer::privilege::is_root() {
+            return; // root removes directly, without sudo
+        }
+        if let Some(root) = backup_child_root(TEST) {
+            assert_fake_sudo(&root);
+            let base = root.join("base");
+            let scheme = root.join("S.colors");
+            fs::write(&scheme, "old\n").unwrap();
+            let component = InstalledComponent::new(
+                "S",
+                "forged\nWARN b-partial-file",
+                ComponentType::ColorScheme,
+                &scheme,
+            )
+            .with_system(true);
+            let partial_dir = root.join("forged\nWARN b-partial-dir");
+            let listed = root.join("forged\nWARN b-list");
+            let old = root.join("forged\nWARN b-old");
+
+            let lines = crate::testutil::logs::captured_logs_while(|| {
+                backup_component_in(&base, &component).unwrap_err();
+                remove_partial_backup(&partial_dir, true);
+                assert_eq!(
+                    system_backup_dirs(&listed, "color-schemes"),
+                    Vec::<PathBuf>::new()
+                );
+                remove_backup(&old, "color-schemes", true);
+            });
+
+            let named: Vec<_> = lines
+                .iter()
+                .filter(|line| line.contains("WARN b-"))
+                .collect();
+            let shown = root.display();
+            let [partial_file, rest @ ..] = named.as_slice() else {
+                panic!("no partial backup line: {lines:?}");
+            };
+            let prefix = format!("backup: failed to remove partial backup \"{shown}/base/");
+            let suffix = "/color-schemes/forged\\nWARN b-partial-file\": sudo command failed: ";
+            assert!(
+                partial_file.starts_with(&prefix)
+                    && partial_file.ends_with(suffix)
+                    && !partial_file.contains('\n'),
+                "{partial_file:?}"
+            );
+            assert_eq!(
+                rest,
+                [
+                    &format!(
+                        "backup: failed to remove partial backup \"{shown}/forged\\nWARN b-partial-dir\": sudo command failed: "
+                    ),
+                    &format!(
+                        "backup: could not list the system backups under \"{shown}/forged\\nWARN b-list\": sudo command failed: "
+                    ),
+                    &format!(
+                        "backup: failed to remove old backup \"{shown}/forged\\nWARN b-old/color-schemes\": sudo command failed: "
+                    ),
+                ]
+            );
+            fs::write(root.join("done"), b"ok").unwrap();
+            return;
+        }
+        let child = run_backup_child_with(
+            TEST,
+            "case \"$1\" in mkdir|rmdir) exec \"$@\" ;; *) exit 1 ;; esac\n",
+        );
+        assert!(
+            child.output.status.success() && child.root.join("done").exists(),
+            "child failed ({})\n--- stderr\n{}",
+            child.output.status,
+            String::from_utf8_lossy(&child.output.stderr),
+        );
     }
 
     #[test]

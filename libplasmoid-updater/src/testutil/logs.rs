@@ -84,3 +84,8 @@ pub(crate) fn captured_logs_while(run: impl FnOnce()) -> Vec<String> {
     run();
     captured_logs().into_iter().skip(mark).collect()
 }
+
+/// The lines of `lines` that name `marker`, raw or escaped.
+pub(crate) fn naming<'a>(lines: &'a [String], marker: &str) -> Vec<&'a String> {
+    lines.iter().filter(|line| line.contains(marker)).collect()
+}

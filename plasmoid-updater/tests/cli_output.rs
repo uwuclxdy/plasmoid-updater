@@ -1622,8 +1622,9 @@ fn an_undecidable_system_dir_is_one_unread_registry_source() {
     let Some(run) = undecidable_system_dir_run() else {
         return;
     };
+    let knewstuff = format!("{UNDECIDABLE}/knewstuff3");
     let expected = format!(
-        "warn: cannot read the KNewStuff registries in {UNDECIDABLE}/knewstuff3 (cannot check {UNDECIDABLE:?}: Permission denied (os error 13)); install records beside the components they list may be skipped, so this run deletes no old backup"
+        "warn: cannot read the KNewStuff registries in {knewstuff:?} (cannot check {UNDECIDABLE:?}: Permission denied (os error 13)); install records beside the components they list may be skipped, so this run deletes no old backup"
     );
     let scanning: Vec<&str> = run
         .stderr

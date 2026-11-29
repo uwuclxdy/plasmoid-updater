@@ -381,6 +381,10 @@ pub(crate) fn mv_supports_exchange() -> bool {
 /// keeps its two-rename fallback. Any other failure is sudo's own, such as an
 /// authentication it did not get, and stays an error: falling back would only
 /// prompt again for a privilege this run does not have.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the component path is store-controlled: Display prints a newline in it raw"
+)]
 pub(crate) fn sudo_exchange(a: &Path, b: &Path) -> Result<bool, ComponentFailure> {
     // The refusals below are matched by their English phrases, and `mv` prints
     // them in the locale it inherits. `LC_ALL` goes as an argument to `env`
@@ -406,10 +410,8 @@ pub(crate) fn sudo_exchange(a: &Path, b: &Path) -> Result<bool, ComponentFailure
     if refused_exchange(detail) {
         log::debug!(
             target: "install",
-            "sudo mv --exchange failed for {} ({}): {}",
-            b.display(),
+            "sudo mv --exchange failed for {b:?} ({}): {detail}",
             output.status,
-            detail,
         );
         return Ok(false);
     }
@@ -3196,6 +3198,69 @@ mod tests {
             "a sudo refusal read as a filesystem refusal: {outcome}"
         );
         assert!(outcome.contains("a password is required"), "{outcome}");
+    }
+
+    const EXCHANGE_LINE_CHILD: &str =
+        "installer::privilege::tests::a_refused_exchange_line_escapes_its_path";
+
+    /// The fake `sudo` answers every command the way `mv` refuses an exchange
+    /// on a filesystem without it, and runs nothing.
+    #[test]
+    fn a_refused_exchange_line_escapes_its_path() {
+        if std::env::var_os("PU_TEST_EXCHANGE_LINE").is_some() {
+            let root = PathBuf::from(std::env::var("PU_TEST_ROOT").unwrap());
+            let resolved = Command::new("sh")
+                .args(["-c", "command -v sudo"])
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&resolved.stdout).trim(),
+                root.join("bin/sudo").to_string_lossy(),
+                "a real sudo would run against a system path"
+            );
+            let b = root.join("forged\nDEBUG p-exchange");
+
+            let lines = crate::testutil::logs::captured_logs_while(|| {
+                assert!(matches!(sudo_exchange(&root.join("a"), &b), Ok(false)));
+            });
+
+            let named: Vec<_> = lines
+                .iter()
+                .filter(|line| line.contains("DEBUG p-exchange"))
+                .collect();
+            let expected = format!(
+                "install: sudo mv --exchange failed for \"{}/forged\\nDEBUG p-exchange\" (exit status: 1): mv: cannot exchange 'a' and 'b': Operation not supported",
+                root.display()
+            );
+            assert_eq!(named, [&expected]);
+            std::fs::write(root.join("done"), b"ok").unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        super::super::install::tests::write_script(
+            &bin.join("sudo"),
+            "#!/bin/sh\nprintf \"mv: cannot exchange 'a' and 'b': Operation not supported\\n\" >&2\nexit 1\n",
+        );
+
+        let output = super::super::install::tests::run_child(
+            EXCHANGE_LINE_CHILD,
+            &bin,
+            &[
+                ("PU_TEST_EXCHANGE_LINE", "1"),
+                ("PU_TEST_ROOT", root.to_str().unwrap()),
+            ],
+        );
+
+        assert!(
+            output.status.success() && root.join("done").exists(),
+            "child run failed: {}\n--- stderr\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 
     const LOCALE_CHILD: &str = "installer::privilege::tests::a_sudo_mv_is_run_in_the_c_locale";

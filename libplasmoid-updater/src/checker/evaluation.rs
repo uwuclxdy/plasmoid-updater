@@ -35,17 +35,20 @@ pub(crate) fn check_component(
     lookup: &IdLookup,
 ) -> ComponentCheckResult {
     let Some(content_id) = resolution::resolve_content_id(component, store_entries, lookup) else {
-        let version_str = if component.version.is_empty() {
-            "<empty>"
+        if component.version.is_empty() {
+            log::debug!(
+                target: "resolver",
+                "could not resolve id for {:?} (version: <empty>)",
+                component.name,
+            );
         } else {
-            &component.version
-        };
-        log::debug!(
-            target: "resolver",
-            "could not resolve id for '{}' (version: {})",
-            component.name,
-            version_str,
-        );
+            log::debug!(
+                target: "resolver",
+                "could not resolve id for {:?} (version: {:?})",
+                component.name,
+                component.version,
+            );
+        }
         let installed_version = (!component.version.is_empty()).then(|| component.version.clone());
         let diagnostic = Diagnostic::new(
             component.name.clone(),
@@ -61,8 +64,7 @@ pub(crate) fn check_component(
     let entry = resolution::find_store_entry(store_entries, content_id).or_else(|| {
         log::debug!(
             target: "resolver",
-            "registry id {} not in catalog for '{}', retrying name match",
-            content_id,
+            "registry id {content_id} not in catalog for {:?}, retrying name match",
             component.name
         );
         resolution::resolve_by_name_only(component, store_entries)
@@ -72,8 +74,7 @@ pub(crate) fn check_component(
     let Some(entry) = entry else {
         log::debug!(
             target: "resolver",
-            "store entry not found for id {} ({})",
-            content_id,
+            "store entry not found for id {content_id} ({:?})",
             component.name
         );
         let diagnostic = Diagnostic::new(
@@ -105,7 +106,7 @@ pub(crate) fn evaluate_store_entry(
     if !component.component_type.matches_type_id(entry.type_id) {
         log::warn!(
             target: "resolver",
-            "store entry {} is type {}, not {}: refusing it for '{}'",
+            "store entry {} is type {}, not {}: refusing it for {:?}",
             entry.id,
             entry.type_id,
             component.component_type,
@@ -132,9 +133,8 @@ pub(crate) fn evaluate_store_entry(
     let Some(download_info) = resolution::select_download_with_info(entry, &entry.version) else {
         log::warn!(
             target: "resolver",
-            "no download url for '{}' (id: {})",
-            component.name,
-            content_id
+            "no download url for {:?} (id: {content_id})",
+            component.name
         );
         let installed_version = (!component.version.is_empty()).then(|| component.version.clone());
         let available_version = (!entry.version.is_empty()).then(|| entry.version.clone());
@@ -164,6 +164,7 @@ pub(crate) fn evaluate_store_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::logs::naming;
     use crate::{
         registry::RegistryInstall,
         types::{ComponentType, DownloadLink},
@@ -334,6 +335,102 @@ mod tests {
                 ComponentCheckResult::Update(_)
             ),
             "an icon theme entry was refused for an icon theme"
+        );
+    }
+
+    fn no_lookup(check: impl FnOnce(&IdLookup<'_>)) {
+        let wid = HashMap::new();
+        let reg = HashMap::new();
+        check(&IdLookup {
+            widgets_id_table: &wid,
+            registry_id_cache: &reg,
+        });
+    }
+
+    #[test]
+    fn an_unresolved_component_line_escapes_its_name_and_version() {
+        let mut component = make_component("Forged\nDEBUG e-resolve-named", "org.example.u");
+        component.version = "1.0\nDEBUG e-resolve-version".to_string();
+        let mut versionless = make_component("Forged\nDEBUG e-resolve-empty", "org.example.v");
+        versionless.version = String::new();
+
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            no_lookup(|lookup| {
+                drop(check_component(&component, &[], lookup));
+                drop(check_component(&versionless, &[], lookup));
+            });
+        });
+
+        assert_eq!(
+            naming(&lines, "DEBUG e-resolve-"),
+            [
+                "resolver: could not resolve id for \"Forged\\nDEBUG e-resolve-named\" (version: \"1.0\\nDEBUG e-resolve-version\")",
+                "resolver: could not resolve id for \"Forged\\nDEBUG e-resolve-empty\" (version: <empty>)",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stale_registry_id_lines_escape_the_component_name() {
+        let component = make_component("Forged\nDEBUG e-stale", "org.example.stale");
+        let mut reg = HashMap::new();
+        reg.insert(
+            RegistryInstall {
+                component_type: ComponentType::PlasmaWidget,
+                path: PathBuf::from("/tmp/test"),
+            },
+            111_u64,
+        );
+        let wid = HashMap::new();
+        let lookup = IdLookup {
+            widgets_id_table: &wid,
+            registry_id_cache: &reg,
+        };
+
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            drop(check_component(&component, &[], &lookup));
+        });
+
+        assert_eq!(
+            naming(&lines, "DEBUG e-stale"),
+            [
+                "resolver: registry id 111 not in catalog for \"Forged\\nDEBUG e-stale\", retrying name match",
+                "resolver: store entry not found for id 111 (\"Forged\\nDEBUG e-stale\")",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_store_entry_of_another_type_line_escapes_the_component_name() {
+        let mut component = make_component("Forged\nWARN e-type", "Shared");
+        component.component_type = ComponentType::IconTheme;
+        let foreign = make_entry(500, "Shared", "2.0.0", 107);
+
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            drop(evaluate_store_entry(&component, &foreign, 500));
+        });
+
+        assert_eq!(
+            naming(&lines, "WARN e-type"),
+            [
+                "resolver: store entry 500 is type 107, not Icon Theme: refusing it for \"Forged\\nWARN e-type\""
+            ]
+        );
+    }
+
+    #[test]
+    fn a_store_entry_with_no_download_line_escapes_the_component_name() {
+        let component = make_component("Forged\nWARN e-no-url", "org.example.nourl");
+        let mut entry = make_entry(600, "Forged\nWARN e-no-url", "2.0.0", 705);
+        entry.download_links.clear();
+
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            drop(evaluate_store_entry(&component, &entry, 600));
+        });
+
+        assert_eq!(
+            naming(&lines, "WARN e-no-url"),
+            ["resolver: no download url for \"Forged\\nWARN e-no-url\" (id: 600)"]
         );
     }
 

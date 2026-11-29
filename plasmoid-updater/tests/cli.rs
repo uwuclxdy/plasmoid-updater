@@ -874,8 +874,8 @@ fn a_config_dir_that_is_a_regular_file_is_a_usage_error_naming_it() {
     );
 }
 
-/// A config file that cannot be read names the path and the OS error, the
-/// same line the library's `Error::Io` renders, and ends the run fatally.
+/// A config file that cannot be read names the path, quoted, and the OS
+/// error, and ends the run fatally.
 #[test]
 fn an_unreadable_config_file_exits_3_naming_the_path_and_cause() {
     let sandbox = Sandbox::new();
@@ -889,9 +889,25 @@ fn an_unreadable_config_file_exits_3_naming_the_path_and_cause() {
     assert_eq!(run.code, 3, "{run}");
     assert_eq!(
         run.stderr.trim_end(),
+        format!("error: {config_file:?}: Is a directory (os error 21)"),
+        "{run}"
+    );
+}
+
+#[test]
+fn an_unreadable_config_file_line_escapes_its_path() {
+    let sandbox = Sandbox::new();
+    let config_dir = sandbox.tmp_dir().join("forged\nERROR x-config");
+    std::fs::create_dir_all(config_dir.join("plasmoid-updater.toml")).unwrap();
+
+    let run = check_with_config_dir(&sandbox, &common::dead_store_url(), &config_dir);
+
+    assert_eq!(run.code, 3, "{run}");
+    assert_eq!(
+        run.stderr,
         format!(
-            "error: {}: Is a directory (os error 21)",
-            config_file.display()
+            "error: \"{}/forged\\nERROR x-config/plasmoid-updater.toml\": Is a directory (os error 21)\n",
+            sandbox.tmp_dir().display()
         ),
         "{run}"
     );

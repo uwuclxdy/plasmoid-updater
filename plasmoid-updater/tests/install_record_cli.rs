@@ -181,8 +181,7 @@ fn an_unreadable_registry_dir_is_one_record_scan_line_naming_it() {
     std::fs::set_permissions(&knewstuff, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let expected = format!(
-        "warn: cannot read the KNewStuff registries in {} (Permission denied (os error 13)); install records beside the components they list may be skipped, so this run deletes no old backup",
-        knewstuff.display()
+        "warn: cannot read the KNewStuff registries in {knewstuff:?} (Permission denied (os error 13)); install records beside the components they list may be skipped, so this run deletes no old backup"
     );
     let lines: Vec<&str> = run
         .stderr

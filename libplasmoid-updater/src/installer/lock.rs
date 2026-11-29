@@ -33,6 +33,10 @@ impl UpdateLock {
     /// never meet and would install over the same components) and not inside
     /// `plasmoid-updater/` (an older release could leave that directory owned
     /// by root after a sudo run, which would lock the user out of every run).
+    #[expect(
+        clippy::unnecessary_debug_formatting,
+        reason = "the cache path is quoted as data: Display prints a newline in it raw"
+    )]
     pub(crate) fn acquire() -> Result<Self> {
         let cache_home = paths::cache_home();
         let lock_path = lock_path();
@@ -47,8 +51,7 @@ impl UpdateLock {
         if let Some(dir) = prepare_backups_dir(&cache_home) {
             log::warn!(
                 target: "lock",
-                "cannot prepare the backup directory {}; backups will report their own failure",
-                dir.display()
+                "cannot prepare the backup directory {dir:?}; backups will report their own failure"
             );
         }
 
@@ -58,6 +61,10 @@ impl UpdateLock {
     /// The file stays on disk after the run on purpose: unlinking it at the
     /// end would let two runs that start together create and lock two
     /// different inodes for the same path, each believing it holds the lock.
+    #[expect(
+        clippy::unnecessary_debug_formatting,
+        reason = "the cache path is quoted as data: Display prints a newline in it raw"
+    )]
     fn acquire_at(lock_path: &Path) -> Result<Self> {
         let file = OpenOptions::new()
             .create(true)
@@ -76,7 +83,7 @@ impl UpdateLock {
 
         match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
             Ok(flock) => {
-                log::debug!(target: "lock", "acquired update lock at {}", lock_path.display());
+                log::debug!(target: "lock", "acquired update lock at {lock_path:?}");
                 Ok(Self { _flock: flock })
             }
             Err((_, errno)) if errno == nix::errno::Errno::EWOULDBLOCK => {
@@ -365,6 +372,26 @@ fn writable_by(mode: u32, owner: u32, group: u32, groups: &[Gid], euid: Uid, egi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_acquired_lock_line_escapes_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("forged\nDEBUG l-acquired.lock");
+
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            drop(UpdateLock::acquire_at(&lock_path).unwrap());
+        });
+
+        let expected = format!(
+            "lock: acquired update lock at \"{}/forged\\nDEBUG l-acquired.lock\"",
+            dir.path().display()
+        );
+        let named: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("DEBUG l-acquired"))
+            .collect();
+        assert_eq!(named, [&expected]);
+    }
 
     #[test]
     fn the_lock_file_survives_the_run() {

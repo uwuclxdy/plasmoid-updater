@@ -18,6 +18,10 @@ use crate::{
 ///
 /// One registry file that does not parse is logged and skipped: it must not
 /// hide the components of every other type.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the data directory is quoted as data: Display prints a newline in it raw"
+)]
 pub(crate) fn find_installed(system: bool) -> Result<Vec<InstalledComponent>> {
     let types = if system {
         ComponentType::all()
@@ -49,7 +53,7 @@ pub(crate) fn find_installed(system: bool) -> Result<Vec<InstalledComponent>> {
         let exists = match path.try_exists() {
             Ok(exists) => exists,
             Err(e) => {
-                log::warn!(target: "discovery", "cannot access {}: {e}", path.display());
+                log::warn!(target: "discovery", "cannot access {path:?}: {e}");
                 false
             }
         };
@@ -85,6 +89,10 @@ pub(crate) fn find_installed(system: bool) -> Result<Vec<InstalledComponent>> {
     Ok(components)
 }
 
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the scanned path is store-controlled: Display prints a newline in it raw"
+)]
 fn scan_directory(
     dir: &Path,
     default_type: ComponentType,
@@ -99,7 +107,7 @@ fn scan_directory(
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
-            log::warn!(target: "discovery", "cannot scan {}: {e}", dir.display());
+            log::warn!(target: "discovery", "cannot scan {dir:?}: {e}");
             return Ok(components);
         }
     };
@@ -108,11 +116,7 @@ fn scan_directory(
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
-                log::warn!(
-                    target: "discovery",
-                    "cannot read an entry under {}: {e}",
-                    dir.display()
-                );
+                log::warn!(target: "discovery", "cannot read an entry under {dir:?}: {e}");
                 continue;
             }
         };
@@ -121,7 +125,7 @@ fn scan_directory(
             Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => continue,
             Err(e) => {
-                log::warn!(target: "discovery", "cannot stat {}: {e}", path.display());
+                log::warn!(target: "discovery", "cannot stat {path:?}: {e}");
                 continue;
             }
         }
@@ -186,11 +190,10 @@ pub(crate) fn read_metadata(package_dir: &Path) -> Option<PackageMetadata> {
         match json_path.symlink_metadata() {
             Ok(_) => log::warn!(
                 target: "discovery",
-                "ignoring {}: not a regular file",
-                json_path.display()
+                "ignoring {json_path:?}: not a regular file"
             ),
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                log::warn!(target: "discovery", "cannot read {}: {e}", json_path.display());
+                log::warn!(target: "discovery", "cannot read {json_path:?}: {e}");
             }
             Err(_) => {}
         }
@@ -208,14 +211,10 @@ pub(crate) fn read_metadata(package_dir: &Path) -> Option<PackageMetadata> {
     match fs::read_to_string(&json_path) {
         Ok(content) => match serde_json::from_str(&content) {
             Ok(metadata) => return Some(metadata),
-            Err(e) => log::warn!(
-                target: "discovery",
-                "invalid {}: {e}",
-                json_path.display()
-            ),
+            Err(e) => log::warn!(target: "discovery", "invalid {json_path:?}: {e}"),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => log::warn!(target: "discovery", "cannot read {}: {e}", json_path.display()),
+        Err(e) => log::warn!(target: "discovery", "cannot read {json_path:?}: {e}"),
     }
     read_metadata_desktop(package_dir)
 }
@@ -230,16 +229,12 @@ fn read_metadata_desktop(package_dir: &Path) -> Option<PackageMetadata> {
         Ok(false) => return None,
         Ok(true) => {}
         Err(e) => {
-            log::warn!(target: "discovery", "cannot access {}: {e}", path.display());
+            log::warn!(target: "discovery", "cannot access {path:?}: {e}");
             return None;
         }
     }
     if !crate::installer::is_regular_file(&path) {
-        log::warn!(
-            target: "discovery",
-            "ignoring {}: not a regular file",
-            path.display()
-        );
+        log::warn!(target: "discovery", "ignoring {path:?}: not a regular file");
         return None;
     }
     if !crate::installer::metadata_size_ok(&path) {
@@ -254,7 +249,7 @@ fn read_metadata_desktop(package_dir: &Path) -> Option<PackageMetadata> {
     let entry = match freedesktop_entry_parser::parse_entry(&path) {
         Ok(entry) => entry,
         Err(e) => {
-            log::warn!(target: "discovery", "invalid {}: {e}", path.display());
+            log::warn!(target: "discovery", "invalid {path:?}: {e}");
             return None;
         }
     };
@@ -279,7 +274,7 @@ fn read_metadata_desktop(package_dir: &Path) -> Option<PackageMetadata> {
 mod tests {
     use super::*;
 
-    use crate::testutil::logs::{capture_logs, captured_logs_while, captured_warnings_for};
+    use crate::testutil::logs::{capture_logs, captured_logs_while, captured_warnings_for, naming};
 
     #[test]
     fn an_unstattable_entry_is_reported_and_the_scan_continues() {
@@ -445,6 +440,159 @@ mod tests {
                 .any(|line| line.contains("forged\nWARN discovery-desktop")),
             "a raw store path reached a log line: {lines:?}"
         );
+    }
+
+    #[test]
+    fn an_unscannable_directory_line_escapes_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("forged\nWARN d-scan");
+
+        let lines = captured_logs_while(|| {
+            scan_directory(&missing, ComponentType::PlasmaWidget, false, &[]).unwrap();
+        });
+
+        let expected = format!(
+            "discovery: cannot scan \"{}/forged\\nWARN d-scan\": No such file or directory (os error 2)",
+            dir.path().display()
+        );
+        assert_eq!(naming(&lines, "WARN d-scan"), [&expected]);
+    }
+
+    #[test]
+    fn an_unstattable_entry_line_escapes_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("missing-target"),
+            dir.path().join("forged\nWARN d-stat"),
+        )
+        .unwrap();
+
+        let lines = captured_logs_while(|| {
+            scan_directory(dir.path(), ComponentType::PlasmaWidget, false, &[]).unwrap();
+        });
+
+        let expected = format!(
+            "discovery: cannot stat \"{}/forged\\nWARN d-stat\": No such file or directory (os error 2)",
+            dir.path().display()
+        );
+        assert_eq!(naming(&lines, "WARN d-stat"), [&expected]);
+    }
+
+    #[test]
+    fn a_metadata_json_that_is_no_regular_file_line_escapes_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("forged\nWARN d-json-dir");
+        std::fs::create_dir_all(package.join("metadata.json")).unwrap();
+
+        let lines = captured_logs_while(|| drop(read_metadata(&package)));
+
+        let expected = format!(
+            "discovery: ignoring \"{}/forged\\nWARN d-json-dir/metadata.json\": not a regular file",
+            dir.path().display()
+        );
+        assert_eq!(naming(&lines, "WARN d-json-dir"), [&expected]);
+    }
+
+    #[test]
+    fn an_unsearchable_package_lines_escape_both_metadata_paths() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if crate::installer::privilege::is_root() {
+            return; // root searches a directory whatever its mode
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("forged\nWARN d-blocked");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::set_permissions(&package, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let lines = captured_logs_while(|| drop(read_metadata(&package)));
+
+        std::fs::set_permissions(&package, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let root = dir.path().display();
+        let json = format!(
+            "discovery: cannot read \"{root}/forged\\nWARN d-blocked/metadata.json\": Permission denied (os error 13)"
+        );
+        let desktop = format!(
+            "discovery: cannot access \"{root}/forged\\nWARN d-blocked/metadata.desktop\": Permission denied (os error 13)"
+        );
+        assert_eq!(naming(&lines, "WARN d-blocked"), [&json, &desktop]);
+    }
+
+    #[test]
+    fn an_invalid_metadata_json_line_escapes_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("forged\nWARN d-json-invalid");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("metadata.json"), "{").unwrap();
+
+        let lines = captured_logs_while(|| drop(read_metadata(&package)));
+
+        let expected = format!(
+            "discovery: invalid \"{}/forged\\nWARN d-json-invalid/metadata.json\": EOF while parsing an object at line 1 column 1",
+            dir.path().display()
+        );
+        assert_eq!(naming(&lines, "WARN d-json-invalid"), [&expected]);
+    }
+
+    #[test]
+    fn an_unreadable_metadata_json_line_escapes_its_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if crate::installer::privilege::is_root() {
+            return; // root reads a file whatever its mode
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("forged\nWARN d-json-unread");
+        std::fs::create_dir_all(&package).unwrap();
+        let json = package.join("metadata.json");
+        std::fs::write(&json, "{}").unwrap();
+        std::fs::set_permissions(&json, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let lines = captured_logs_while(|| drop(read_metadata(&package)));
+
+        let expected = format!(
+            "discovery: cannot read \"{}/forged\\nWARN d-json-unread/metadata.json\": Permission denied (os error 13)",
+            dir.path().display()
+        );
+        assert_eq!(naming(&lines, "WARN d-json-unread"), [&expected]);
+    }
+
+    #[test]
+    fn a_metadata_desktop_that_is_no_regular_file_line_escapes_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("forged\nWARN d-desktop-dir");
+        std::fs::create_dir_all(package.join("metadata.desktop")).unwrap();
+
+        let lines = captured_logs_while(|| drop(read_metadata(&package)));
+
+        let expected = format!(
+            "discovery: ignoring \"{}/forged\\nWARN d-desktop-dir/metadata.desktop\": not a regular file",
+            dir.path().display()
+        );
+        assert_eq!(naming(&lines, "WARN d-desktop-dir"), [&expected]);
+    }
+
+    #[test]
+    fn an_unparsable_metadata_desktop_line_escapes_its_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if crate::installer::privilege::is_root() {
+            return; // root reads a file whatever its mode
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("forged\nWARN d-desktop-invalid");
+        std::fs::create_dir_all(&package).unwrap();
+        let desktop = package.join("metadata.desktop");
+        std::fs::write(&desktop, "[Desktop Entry]\n").unwrap();
+        std::fs::set_permissions(&desktop, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let lines = captured_logs_while(|| drop(read_metadata(&package)));
+
+        let expected = format!(
+            "discovery: invalid \"{}/forged\\nWARN d-desktop-invalid/metadata.desktop\": Permission denied (os error 13)",
+            dir.path().display()
+        );
+        assert_eq!(naming(&lines, "WARN d-desktop-invalid"), [&expected]);
     }
 
     #[test]

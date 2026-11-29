@@ -256,14 +256,13 @@ fn remove_leftover(path: &Path) -> Result<(), ComponentFailure> {
 /// turn a good install into a failed one, but it must not vanish either.
 ///
 /// The caller names the log target, so a recovery cleanup reads as one.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the path is store-controlled: Display prints a newline in it raw"
+)]
 fn remove_dead_copy(path: &Path, target: &str) {
     if let Err(e) = remove_leftover(path) {
-        log::warn!(
-            target: target,
-            "failed to remove {}: {}",
-            path.display(),
-            e.message
-        );
+        log::warn!(target: target, "failed to remove {path:?}: {}", e.message);
     }
 }
 
@@ -351,13 +350,15 @@ fn swap_by_renames(temp_new: &Path, dest: &Path, temp_old: &Path) -> Result<(), 
 /// Moves the old tree back after a failed swap, logging a failure to do so:
 /// the component's path is empty at that point, so the record is the only
 /// trace of the tree left behind.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the paths are store-controlled: Display prints a newline in them raw"
+)]
 fn put_back(temp_old: &Path, dest: &Path) {
     if let Err(e) = privilege::rename(temp_old, dest) {
         log::error!(
             target: "install",
-            "failed to move {} back to {}: {}",
-            temp_old.display(),
-            dest.display(),
+            "failed to move {temp_old:?} back to {dest:?}: {}",
             e.message
         );
     }
@@ -428,14 +429,17 @@ pub(crate) fn has_interrupted_installs(system: bool) -> bool {
         .any(|dir| !sibling_component_names(dir).is_empty())
 }
 
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the component path is store-controlled: Display prints a newline in it raw"
+)]
 fn recover_in_dir(dir: &Path) {
     for component in sibling_component_names(dir) {
         let dest = dir.join(component);
         if let Err(e) = settle_hidden_siblings(&dest, "recover") {
             log::warn!(
                 target: "recover",
-                "failed to restore {}: {}",
-                dest.display(),
+                "failed to restore {dest:?}: {}",
                 e.message
             );
         }
@@ -498,6 +502,10 @@ fn stranded_display_name(tree: &Path, directory_name: &str) -> String {
 /// and then `dest` was removed, as an uninstall does. It goes back all the
 /// same, since a tree can be the only record a run left and is never dropped
 /// on a guess; the next check offers the component's update again.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the component path is store-controlled: Display prints a newline in it raw"
+)]
 fn settle_hidden_siblings(dest: &Path, target: &str) -> Result<(), ComponentFailure> {
     let temp_new = temp_sibling(dest, TEMP_NEW_SUFFIX);
     let temp_old = temp_sibling(dest, TEMP_OLD_SUFFIX);
@@ -516,20 +524,12 @@ fn settle_hidden_siblings(dest: &Path, target: &str) -> Result<(), ComponentFail
     if new_present && old_present {
         privilege::rename(&temp_new, dest)?;
         remove_dead_copy(&temp_old, target);
-        log::info!(
-            target: target,
-            "finished an interrupted swap at {}",
-            dest.display()
-        );
+        log::info!(target: target, "finished an interrupted swap at {dest:?}");
         return Ok(());
     }
     if old_present {
         privilege::rename(&temp_old, dest)?;
-        log::info!(
-            target: target,
-            "restored {} after an interrupted update",
-            dest.display()
-        );
+        log::info!(target: target, "restored {dest:?} after an interrupted update");
         return Ok(());
     }
     remove_dead_copy(&temp_new, target);
@@ -616,6 +616,10 @@ pub(super) fn patch_metadata(
 }
 
 /// Patches a `metadata.desktop` file to update the `X-KDE-PluginInfo-Version` field.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the metadata path is store-controlled: Display prints a newline in it raw"
+)]
 pub(super) fn patch_metadata_desktop(
     metadata_path: &Path,
     new_version: &str,
@@ -654,7 +658,7 @@ pub(super) fn patch_metadata_desktop(
     };
 
     if !found {
-        log::debug!(target: "patch", "no X-KDE-PluginInfo-Version field in {}", metadata_path.display());
+        log::debug!(target: "patch", "no X-KDE-PluginInfo-Version field in {metadata_path:?}");
         return Ok(());
     }
 
@@ -1313,6 +1317,15 @@ fn kpackagetool_failure(output: &std::process::Output) -> ComponentFailure {
 /// would refuse it, so the package is copied over the tree instead. Every
 /// other failure is reported with the tool's own output, so a failed update is
 /// never turned into a remove and reinstall. Nothing is removed with `-r`.
+///
+/// A package whose plugin id this module cannot read keeps the tool's failure
+/// on that answer instead of being copied over the tree. [`prepare_package`]
+/// refuses such a package before any install starts, so no update reaches
+/// that guard: it is defence in depth for a caller that skips the preparation.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the component path is store-controlled: Display prints a newline in it raw"
+)]
 fn install_via_kpackagetool(
     package_dir: &Path,
     component: &InstalledComponent,
@@ -1353,9 +1366,9 @@ fn install_via_kpackagetool(
     // installs it.
     log::info!(
         target: "install",
-        "{:?}: kpackagetool6 does not recognise {}, which is in place; copying the package there",
+        "{:?}: kpackagetool6 does not recognise {:?}, which is in place; copying the package there",
         component.name,
-        component.path.display(),
+        component.path,
     );
     atomic_install_dir(package_dir, &component.path)
 }
@@ -1917,47 +1930,67 @@ pub(super) fn install_direct(
     }
 }
 
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the component path is store-controlled: Display prints a newline in it raw"
+)]
 fn install_color_scheme(color_file: &Path, dest_path: &Path) -> Result<(), ComponentFailure> {
     atomic_install_file(color_file, dest_path)?;
-    log::debug!(target: "install", "copied color scheme to {}", dest_path.display());
+    log::debug!(target: "install", "copied color scheme to {dest_path:?}");
     Ok(())
 }
 
 /// Installs the directory holding `index.theme` (an icon or cursor theme).
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the component path is store-controlled: Display prints a newline in it raw"
+)]
 fn install_index_theme(source_dir: &Path, dest_dir: &Path) -> Result<(), ComponentFailure> {
     atomic_install_dir(source_dir, dest_dir)?;
-    log::debug!(target: "install", "copied theme to {}", dest_dir.display());
+    log::debug!(target: "install", "copied theme to {dest_dir:?}");
     Ok(())
 }
 
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the component path is store-controlled: Display prints a newline in it raw"
+)]
 pub(super) fn install_wallpaper(source: &Path, dest: &Path) -> Result<(), ComponentFailure> {
     if source.is_file() {
         atomic_install_file(source, dest)?;
-        log::debug!(target: "install", "copied wallpaper to {}", dest.display());
+        log::debug!(target: "install", "copied wallpaper to {dest:?}");
     } else {
         atomic_install_dir(source, dest)?;
-        log::debug!(target: "install", "copied wallpaper dir to {}", dest.display());
+        log::debug!(target: "install", "copied wallpaper dir to {dest:?}");
     }
     Ok(())
 }
 
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the component path is store-controlled: Display prints a newline in it raw"
+)]
 fn install_theme_dir(
     source_dir: &Path,
     dest_dir: &Path,
     component_type: ComponentType,
 ) -> Result<(), ComponentFailure> {
     atomic_install_dir(source_dir, dest_dir)?;
-    log::debug!(target: "install", "copied {} to {}", component_type, dest_dir.display());
+    log::debug!(target: "install", "copied {component_type} to {dest_dir:?}");
     Ok(())
 }
 
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the component path is store-controlled: Display prints a newline in it raw"
+)]
 pub(super) fn install_raw_file(
     downloaded: &Path,
     component: &InstalledComponent,
 ) -> Result<(), ComponentFailure> {
     let dest = &component.path;
     atomic_install_file(downloaded, dest)?;
-    log::debug!(target: "install", "copied raw file to {}", dest.display());
+    log::debug!(target: "install", "copied raw file to {dest:?}");
     Ok(())
 }
 
@@ -1967,7 +2000,164 @@ pub(in crate::installer) mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
-    use crate::testutil::logs::{capture_logs, captured_logs, captured_logs_while};
+    use crate::testutil::logs::{capture_logs, captured_logs, captured_logs_while, naming};
+
+    /// The failure text names the path raw (`ComponentFailure::io`), so the
+    /// line still breaks there; the path the line itself prints is escaped.
+    #[test]
+    fn a_dead_copy_that_cannot_be_removed_line_escapes_its_path() {
+        if privilege::is_root() {
+            return; // root looks inside a 0o000 directory too
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("forged\nWARN i-dead");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let lines = captured_logs_while(|| remove_dead_copy(&blocked.join("x"), "install"));
+
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let prefix = format!(
+            "install: failed to remove \"{}/forged\\nWARN i-dead/x\": ",
+            dir.path().display()
+        );
+        let named = naming(&lines, "WARN i-dead");
+        assert!(
+            named.len() == 1
+                && named[0].starts_with(&prefix)
+                && named[0].ends_with(": Permission denied (os error 13)"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_tree_that_cannot_be_put_back_line_escapes_its_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp_old = dir.path().join(".forged\nERROR i-put-back");
+        let dest = dir.path().join("dest");
+
+        let lines = captured_logs_while(|| put_back(&temp_old, &dest));
+
+        let root = dir.path().display();
+        let expected = format!(
+            "install: failed to move \"{root}/.forged\\nERROR i-put-back\" back to \"{root}/dest\": {root}/dest: No such file or directory (os error 2)"
+        );
+        assert_eq!(naming(&lines, "ERROR i-put-back"), [&expected]);
+    }
+
+    /// The failure text names the destination raw (`ComponentFailure::io`),
+    /// so the line still breaks there.
+    #[test]
+    fn a_sibling_the_recovery_cannot_settle_line_escapes_its_path() {
+        if privilege::is_root() {
+            return; // root looks inside an unsearchable directory too
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let types = dir.path().join("types");
+        std::fs::create_dir_all(types.join(".forged\nWARN i-recover.plasmoid-updater-old"))
+            .unwrap();
+        std::fs::set_permissions(&types, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let lines = captured_logs_while(|| recover_in_dir(&types));
+
+        std::fs::set_permissions(&types, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let prefix = format!(
+            "recover: failed to restore \"{}/forged\\nWARN i-recover\": ",
+            types.display()
+        );
+        let named = naming(&lines, "WARN i-recover");
+        assert!(
+            named.len() == 1
+                && named[0].starts_with(&prefix)
+                && named[0].ends_with(": Permission denied (os error 13)"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn the_interrupted_swap_lines_escape_their_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let swapped = dir.path().join("forged\nINFO i-settle-swap");
+        std::fs::create_dir_all(temp_sibling(&swapped, TEMP_NEW_SUFFIX)).unwrap();
+        std::fs::create_dir_all(temp_sibling(&swapped, TEMP_OLD_SUFFIX)).unwrap();
+        let restored = dir.path().join("forged\nINFO i-settle-restored");
+        std::fs::create_dir_all(temp_sibling(&restored, TEMP_OLD_SUFFIX)).unwrap();
+
+        let lines = captured_logs_while(|| {
+            settle_hidden_siblings(&swapped, "recover").unwrap();
+            settle_hidden_siblings(&restored, "recover").unwrap();
+        });
+
+        let root = dir.path().display();
+        assert_eq!(
+            naming(&lines, "INFO i-settle-"),
+            [
+                &format!(
+                    "recover: finished an interrupted swap at \"{root}/forged\\nINFO i-settle-swap\""
+                ),
+                &format!(
+                    "recover: restored \"{root}/forged\\nINFO i-settle-restored\" after an interrupted update"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_metadata_desktop_with_no_version_line_escapes_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("forged\nDEBUG i-no-version");
+        std::fs::create_dir_all(&package).unwrap();
+        let desktop = package.join("metadata.desktop");
+        std::fs::write(&desktop, "[Desktop Entry]\nName=N\n").unwrap();
+
+        let lines = captured_logs_while(|| patch_metadata_desktop(&desktop, "2.0").unwrap());
+
+        let expected = format!(
+            "patch: no X-KDE-PluginInfo-Version field in \"{}/forged\\nDEBUG i-no-version/metadata.desktop\"",
+            dir.path().display()
+        );
+        assert_eq!(naming(&lines, "DEBUG i-no-version"), [&expected]);
+    }
+
+    #[test]
+    fn the_direct_install_lines_escape_their_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("src.file");
+        std::fs::write(&file, "new\n").unwrap();
+        let tree = dir.path().join("src.tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("index.theme"), "new\n").unwrap();
+        let dest = |name: &str| dir.path().join(format!("forged\nDEBUG i-direct {name}"));
+        let raw = InstalledComponent::new("R", "r", ComponentType::Wallpaper, dest("raw"));
+
+        let lines = captured_logs_while(|| {
+            install_color_scheme(&file, &dest("scheme")).unwrap();
+            install_index_theme(&tree, &dest("icons")).unwrap();
+            install_wallpaper(&file, &dest("image")).unwrap();
+            install_wallpaper(&tree, &dest("folder")).unwrap();
+            install_theme_dir(&tree, &dest("style"), ComponentType::PlasmaStyle).unwrap();
+            install_raw_file(&file, &raw).unwrap();
+        });
+
+        let root = dir.path().display();
+        assert_eq!(
+            naming(&lines, "DEBUG i-direct"),
+            [
+                &format!(
+                    "install: copied color scheme to \"{root}/forged\\nDEBUG i-direct scheme\""
+                ),
+                &format!("install: copied theme to \"{root}/forged\\nDEBUG i-direct icons\""),
+                &format!("install: copied wallpaper to \"{root}/forged\\nDEBUG i-direct image\""),
+                &format!(
+                    "install: copied wallpaper dir to \"{root}/forged\\nDEBUG i-direct folder\""
+                ),
+                &format!(
+                    "install: copied Plasma Style to \"{root}/forged\\nDEBUG i-direct style\""
+                ),
+                &format!("install: copied raw file to \"{root}/forged\\nDEBUG i-direct raw\""),
+            ]
+        );
+    }
 
     #[test]
     fn atomic_install_file_creates_dest() {
@@ -4590,9 +4780,8 @@ exec sleep 30
             component.name = "Forged tool\nWARN tool-name".to_string();
             let package = root.join("package/org.test.widget");
             let expected = format!(
-                "install: {:?}: kpackagetool6 does not recognise {}",
-                component.name,
-                component.path.display()
+                "install: {:?}: kpackagetool6 does not recognise {:?}",
+                component.name, component.path
             );
 
             let lines = captured_logs_while(|| {
@@ -4638,6 +4827,70 @@ exec sleep 30
             &bin,
             &[
                 ("PU_TEST_NOT_RECOGNISED", "1"),
+                ("PU_TEST_CHILD_DONE", done.to_str().unwrap()),
+                ("PU_TEST_ROOT", dir.path().to_str().unwrap()),
+            ],
+        );
+
+        assert!(
+            output.status.success() && done.exists(),
+            "child run failed ({}; body completed: {})\n--- stderr\n{}",
+            output.status,
+            done.exists(),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    const NOT_RECOGNISED_PATH_CHILD: &str =
+        "installer::install::tests::an_unrecognised_install_line_escapes_the_installed_path";
+
+    #[test]
+    fn an_unrecognised_install_line_escapes_the_installed_path() {
+        if std::env::var_os("PU_TEST_NOT_RECOGNISED_PATH").is_some() {
+            let root = PathBuf::from(std::env::var("PU_TEST_ROOT").unwrap());
+            let component = widget_at(
+                &root.join("forged\nINFO i-tool/org.test.widget"),
+                "org.test.widget",
+            );
+            let package = root.join("package/org.test.widget");
+
+            let lines = captured_logs_while(|| {
+                install_via_kpackagetool(&package, &component, false).unwrap();
+            });
+
+            let expected = format!(
+                "install: \"Installed Widget\": kpackagetool6 does not recognise \"{}/forged\\nINFO i-tool/org.test.widget\", which is in place; copying the package there",
+                root.display()
+            );
+            assert_eq!(naming(&lines, "INFO i-tool"), [&expected]);
+            std::fs::write(std::env::var_os("PU_TEST_CHILD_DONE").unwrap(), b"ok").unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_script(
+            &bin.join("kpackagetool6"),
+            "#!/bin/sh\necho 'Error: Plugin org.test.widget is not installed.' >&2\nexit 2\n",
+        );
+        let package = dir.path().join("package/org.test.widget");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("metadata.json"),
+            r#"{"KPlugin": {"Id": "org.test.widget"}}"#,
+        )
+        .unwrap();
+        let component = dir.path().join("forged\nINFO i-tool/org.test.widget");
+        std::fs::create_dir_all(&component).unwrap();
+        std::fs::write(component.join("contents.txt"), "old\n").unwrap();
+        let done = dir.path().join("child-done");
+
+        let output = run_child(
+            NOT_RECOGNISED_PATH_CHILD,
+            &bin,
+            &[
+                ("PU_TEST_NOT_RECOGNISED_PATH", "1"),
                 ("PU_TEST_CHILD_DONE", done.to_str().unwrap()),
                 ("PU_TEST_ROOT", dir.path().to_str().unwrap()),
             ],
@@ -4892,7 +5145,7 @@ exec sleep 30
     /// and upgraded one), but this module cannot read it, so the refusal
     /// names the read failure rather than claiming the package records no id.
     #[test]
-    fn a_metadata_desktop_over_the_cap_is_refused_as_id_less() {
+    fn a_metadata_desktop_over_the_cap_is_refused_naming_the_cap() {
         let dir = tempfile::tempdir().unwrap();
         let extract = dir.path().join("extract");
         let package = extract.join("org.test.widget");
@@ -4940,10 +5193,46 @@ exec sleep 30
         let refusal = prepare_package(&extract, &component, "2.0").unwrap_err();
 
         assert_eq!(refusal.kind, FailureKind::Install);
-        assert!(
-            refusal.message.contains("records no plugin id"),
-            "{}",
-            refusal.message
+        assert_eq!(
+            refusal.message,
+            "the package records no plugin id, which kpackagetool6 needs to install it"
+        );
+    }
+
+    /// An over-cap `metadata.json` is refused naming the cap, before the
+    /// `metadata.desktop` beside it is read.
+    #[test]
+    fn a_metadata_json_over_the_cap_is_refused_naming_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let extract = dir.path().join("extract");
+        let package = extract.join("org.test.widget");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("metadata.json"),
+            format!(
+                r#"{{"KPlugin": {{"Id": "org.test.widget"}}}}{}"#,
+                " ".repeat(MAX_METADATA_BYTES as usize)
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("metadata.desktop"),
+            "[Desktop Entry]\nX-KDE-PluginInfo-Name=org.test.widget\n",
+        )
+        .unwrap();
+        let installed = dir.path().join("installed");
+        std::fs::create_dir_all(&installed).unwrap();
+        let component = widget_at(&installed, "org.test.widget");
+
+        let refusal = prepare_package(&extract, &component, "2.0").unwrap_err();
+
+        assert_eq!(refusal.kind, FailureKind::Install);
+        assert_eq!(
+            refusal.message,
+            format!(
+                "{}/extract/org.test.widget/metadata.json is larger than the 1048576-byte metadata cap",
+                dir.path().display()
+            )
         );
     }
 
@@ -5139,7 +5428,7 @@ exec sleep 30
     /// a fallback type's package is refused here, naming the read failure, and
     /// the direct install decides.
     #[test]
-    fn an_unreadable_metadata_desktop_is_refused_as_id_less() {
+    fn an_unreadable_metadata_desktop_is_refused_naming_the_read_error() {
         if privilege::is_root() {
             return;
         }

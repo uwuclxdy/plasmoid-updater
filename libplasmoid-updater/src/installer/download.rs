@@ -95,6 +95,10 @@ pub(crate) fn remove_stale_temp_dirs() {
     sweep_stale_dirs(&temp_base(), nix::unistd::Uid::effective().as_raw());
 }
 
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the temp dir is quoted as data: Display prints a newline in it raw"
+)]
 fn sweep_stale_dirs(base: &Path, owner: u32) {
     let Ok(entries) = fs::read_dir(base) else {
         return;
@@ -116,7 +120,7 @@ fn sweep_stale_dirs(base: &Path, owner: u32) {
             && owned
             && let Err(e) = remove_tree(&path)
         {
-            log::warn!(target: "cleanup", "failed to remove stale temp dir {}: {e}", path.display());
+            log::warn!(target: "cleanup", "failed to remove stale temp dir {path:?}: {e}");
         }
     }
 }
@@ -133,6 +137,10 @@ fn remove_tree(path: &Path) -> std::io::Result<()> {
 
 /// Gives its owner write access to every directory below `path`, which is what
 /// removing their entries takes.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the extracted path is store-controlled: Display prints a newline in it raw"
+)]
 fn grant_owner_access(path: &Path) {
     // A link is removed as its parent's entry and never walked: its target is
     // not this run's to change.
@@ -146,7 +154,7 @@ fn grant_owner_access(path: &Path) {
     if mode & 0o700 != 0o700
         && let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))
     {
-        log::debug!(target: "cleanup", "failed to make {} removable: {e}", path.display());
+        log::debug!(target: "cleanup", "failed to make {path:?} removable: {e}");
     }
     let Ok(entries) = fs::read_dir(path) else {
         return;
@@ -342,7 +350,7 @@ pub(crate) fn download_package(
                 format!("checksum mismatch: expected {expected}, got {actual}"),
             ));
         }
-        log::debug!(target: "checksum", "verified md5 for {file_name}");
+        log::debug!(target: "checksum", "verified md5 for {file_name:?}");
     }
 
     Ok(dest)
@@ -998,6 +1006,79 @@ mod tests {
         std::fs::write(path.join("test.txt"), b"data").unwrap();
         drop(temp);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_stale_dir_the_sweep_cannot_remove_line_escapes_its_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if crate::installer::privilege::is_root() {
+            return; // root unlinks out of a 0o555 directory too
+        }
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(base.path().join("plasmoid-updater-forged\nWARN w-sweep")).unwrap();
+        std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            sweep_stale_dirs(base.path(), nix::unistd::Uid::effective().as_raw());
+        });
+
+        std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let expected = format!(
+            "cleanup: failed to remove stale temp dir \"{}/plasmoid-updater-forged\\nWARN w-sweep\": Permission denied (os error 13)",
+            base.path().display()
+        );
+        let named: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("WARN w-sweep"))
+            .collect();
+        assert_eq!(named, [&expected]);
+    }
+
+    /// procfs refuses a mode change even for the path's owner (measured 2026-11-29:
+    /// `EPERM` on `/proc/self/fd`), so the forged path draws the line.
+    #[test]
+    fn a_directory_the_sweep_cannot_make_removable_line_escapes_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("forged\nDEBUG w-chmod");
+        std::os::unix::fs::symlink("/proc/self", &link).unwrap();
+        let path = link.join("fd");
+
+        let lines = crate::testutil::logs::captured_logs_while(|| grant_owner_access(&path));
+
+        let expected = format!(
+            "cleanup: failed to make \"{}/forged\\nDEBUG w-chmod/fd\" removable: Operation not permitted (os error 1)",
+            dir.path().display()
+        );
+        let named: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("DEBUG w-chmod"))
+            .collect();
+        assert_eq!(named, [&expected]);
+    }
+
+    /// The download's file name is the store URL's last segment, which the
+    /// HTTP client fetches with the newline dropped but the run keeps raw.
+    #[test]
+    fn a_verified_download_line_escapes_its_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = serve_once(Vec::new()).replace("package.tar.gz", "forged\nDEBUG w-md5.tar.gz");
+        // The md5 of no bytes.
+        let update = update_fixture(&url, Some("d41d8cd98f00b204e9800998ecf8427e"), None);
+        let client = reqwest::blocking::Client::new();
+
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            download_package(&update, &client, dir.path(), &()).unwrap();
+        });
+
+        let named: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("DEBUG w-md5"))
+            .collect();
+        assert_eq!(
+            named,
+            ["checksum: verified md5 for \"forged\\nDEBUG w-md5.tar.gz\""]
+        );
     }
 
     #[test]

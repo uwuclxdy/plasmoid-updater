@@ -305,7 +305,7 @@ fn report_outcome(
             });
         }
         Err(e) => {
-            log::debug!(target: "update", "failed for {}: {}", component.name, e.message);
+            log::debug!(target: "update", "failed for {:?}: {}", component.name, e.message);
             reporter.event(&Event::Failed {
                 name: component.name.clone(),
                 id,
@@ -328,6 +328,31 @@ mod tests {
     use crate::testutil::logs::captured_logs_while;
 
     use super::{ExcludeMatcher, InvalidPattern, compile_exclude_patterns};
+
+    #[test]
+    fn a_failed_install_line_escapes_the_component_name() {
+        let component = crate::InstalledComponent::new(
+            "Forged\nDEBUG u-failed",
+            "S.colors",
+            crate::ComponentType::ColorScheme,
+            "/r/S.colors",
+        );
+        let failure = Err(super::ComponentFailure::new(
+            crate::FailureKind::Install,
+            "the tool refused it",
+        ));
+
+        let lines = captured_logs_while(|| super::report_outcome(&component, &failure, &()));
+
+        let named: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("DEBUG u-failed"))
+            .collect();
+        assert_eq!(
+            named,
+            ["update: failed for \"Forged\\nDEBUG u-failed\": the tool refused it"]
+        );
+    }
 
     #[test]
     fn compile_keeps_valid_patterns_and_matches_both_substrings_and_anchors() {

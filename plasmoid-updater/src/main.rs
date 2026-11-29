@@ -179,7 +179,7 @@ enum Stop {
     /// own spawn failure, reported rather than dressed as a library error.
     MissingTool(&'static str),
     /// A filesystem operation on the config file failed; the bin's own error,
-    /// rendered the way the library's `Error::Io` reads.
+    /// naming the path in its debug form.
     Io {
         path: PathBuf,
         source: std::io::Error,
@@ -197,6 +197,10 @@ impl From<lib::Error> for Stop {
     }
 }
 
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the config path is quoted as data: Display prints a newline in it raw"
+)]
 fn main() {
     let cli = Cli::parse();
     logger::init(cli.quiet, cli.verbose);
@@ -217,7 +221,7 @@ fn main() {
             ExitCode::Fatal
         }
         Err(Stop::Io { path, source }) => {
-            log::error!("{}: {source}", path.display());
+            log::error!("{path:?}: {source}");
             ExitCode::Fatal
         }
         Err(Stop::Output(error)) => {

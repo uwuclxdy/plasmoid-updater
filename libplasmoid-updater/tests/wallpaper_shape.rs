@@ -939,8 +939,8 @@ fn a_run_killed_before_the_swap_is_repaired_before_the_next_install() {
         assert!(result.failed.is_empty(), "the update failed: {result:?}");
         assert_eq!(result.succeeded.len(), 1, "{result:?}");
         let lines = LINES.lock().unwrap().clone();
-        let restored = format!("restore: restored {} from ", dir.display());
-        let copied = format!("install: copied wallpaper dir to {}", dir.display());
+        let restored = format!("restore: restored {dir:?} from ");
+        let copied = format!("install: copied wallpaper dir to {dir:?}");
         let restored_at = lines.iter().position(|line| line.starts_with(&restored));
         let copied_at = lines.iter().position(|line| *line == copied);
         assert!(

@@ -573,9 +573,13 @@ fn record_scan_warned_about(registry: &Path) -> bool {
 /// Warns that the store-id cache could not read `registry`, unless a record
 /// scan in this process already named that file: one failure draws one line,
 /// and a registry no record scan read keeps its own.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the registry path is quoted as data: Display prints a newline in it raw"
+)]
 fn warn_unread_registry(registry: &Path, error: &dyn std::fmt::Display) {
     if !record_scan_warned_about(registry) {
-        log::warn!(target: "registry", "{}: {error}", registry.display());
+        log::warn!(target: "registry", "{registry:?}: {error}");
     }
 }
 
@@ -778,6 +782,10 @@ fn system_registry_target(
 ///
 /// `system` selects the write path: a system registry sits in a root-owned
 /// directory, so its rewrite runs through sudo.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the registry path is quoted as data: Display prints a newline in it raw"
+)]
 fn update_registry_file(registry: &Path, update: &AvailableUpdate, system: bool) -> Result<()> {
     let component = &update.installed;
     let release_date = utils::extract_date_from_iso(&update.release_date);
@@ -820,8 +828,7 @@ fn update_registry_file(registry: &Path, update: &AvailableUpdate, system: bool)
         write_registry(registry, &updated, original.as_deref(), system)?;
         log::debug!(
             target: "registry",
-            "updated {:?} for {}",
-            registry,
+            "updated {registry:?} for {:?}",
             component.name
         );
         return Ok(());
@@ -840,9 +847,8 @@ fn update_registry_file(registry: &Path, update: &AvailableUpdate, system: bool)
     write_registry(registry, &new_content, original.as_deref(), system)?;
     log::debug!(
         target: "registry",
-        "added {} to {:?}",
-        component.name,
-        registry
+        "added {:?} to {registry:?}",
+        component.name
     );
     Ok(())
 }
@@ -1028,6 +1034,7 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     use super::*;
+    use crate::testutil::logs::naming;
 
     #[test]
     fn a_registry_rewrite_replaces_the_file_through_a_rename_and_keeps_its_mode() {
@@ -1053,6 +1060,54 @@ mod tests {
             .map(|entry| entry.file_name())
             .collect();
         assert_eq!(entries.len(), 1, "leftover temp file: {entries:?}");
+    }
+
+    #[test]
+    fn an_unread_registry_line_escapes_its_path() {
+        let registry = Path::new("/r/forged\nWARN g-unread/colorschemes.knsregistry");
+
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            warn_unread_registry(registry, &"Permission denied (os error 13)");
+        });
+
+        assert_eq!(
+            naming(&lines, "WARN g-unread"),
+            [
+                "registry: \"/r/forged\\nWARN g-unread/colorschemes.knsregistry\": Permission denied (os error 13)"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_registry_write_lines_escape_the_component_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("colorschemes.knsregistry");
+        let update = AvailableUpdate::builder(
+            InstalledComponent::new(
+                "Forged\nDEBUG g-written",
+                "S.colors",
+                ComponentType::ColorScheme,
+                dir.path().join("S.colors"),
+            ),
+            5,
+            "2.0",
+        )
+        .download_url("https://example.test/dl")
+        .build();
+
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            update_registry_file(&registry, &update, false).unwrap();
+            update_registry_file(&registry, &update, false).unwrap();
+        });
+
+        let registry = registry.display();
+        assert_eq!(
+            naming(&lines, "DEBUG g-written"),
+            [
+                &format!("registry: added \"Forged\\nDEBUG g-written\" to \"{registry}\""),
+                &format!("registry: updated \"{registry}\" for \"Forged\\nDEBUG g-written\""),
+            ]
+        );
     }
 
     #[test]
@@ -1539,8 +1594,7 @@ mod tests {
             assert!(cache.is_empty(), "{cache:?}");
         });
         let expected = format!(
-            "registry: {}: failed to parse knewstuff registry: missing <hotnewstuffregistry> root element",
-            registry.display()
+            "registry: {registry:?}: failed to parse knewstuff registry: missing <hotnewstuffregistry> root element"
         );
         assert!(lines.iter().any(|line| line == &expected), "{lines:?}");
     }

@@ -153,6 +153,10 @@ impl RecordSites {
     /// walk is partial: a registry it could not read, or a site it could not
     /// read whole, may hide a record, so no caller may treat a record's
     /// absence as proof. A site read in part gives none of its records.
+    #[expect(
+        clippy::unnecessary_debug_formatting,
+        reason = "the registry directory is quoted as data: Display prints a newline in it raw"
+    )]
     fn records(&self) -> Found {
         let mut found = Found::default();
         for unread in &self.unread_registries {
@@ -162,8 +166,7 @@ impl RecordSites {
                     "record",
                     dir,
                     format_args!(
-                        "cannot read the KNewStuff registries in {} ({why}); install records beside the components they list may be skipped, so this run deletes no old backup",
-                        dir.display()
+                        "cannot read the KNewStuff registries in {dir:?} ({why}); install records beside the components they list may be skipped, so this run deletes no old backup"
                     ),
                 ),
                 UnreadRegistry::File { path, error } => {
@@ -237,6 +240,10 @@ impl RecordSites {
 
     /// Removes `record`, warning when it cannot go; the error is that
     /// warning's detail, for a caller that must not go on without the removal.
+    #[expect(
+        clippy::unnecessary_debug_formatting,
+        reason = "the record path is store-controlled: Display prints a newline in it raw"
+    )]
     fn remove_or_err(&self, record: &Path) -> Result<(), String> {
         let removed = if self.system {
             privilege::remove_file_as_root(record).map_err(|failure| failure.message)
@@ -248,7 +255,7 @@ impl RecordSites {
             }
         };
         if let Err(e) = &removed {
-            log::warn!(target: "record", "failed to remove {}: {}", record.display(), e);
+            log::warn!(target: "record", "failed to remove {record:?}: {e}");
         }
         removed
     }
@@ -294,15 +301,17 @@ impl Found {
     /// process: retention keeps every backup, since one may be the backup a
     /// record there names, and the walk's other readers leave that site's
     /// records out.
+    #[expect(
+        clippy::unnecessary_debug_formatting,
+        reason = "the site path is store-controlled: Display prints a newline in it raw"
+    )]
     fn unreadable(&mut self, dir: &Path, error: &std::io::Error) {
         self.partial = true;
         warn_once(
             "record",
             dir,
             format_args!(
-                "cannot read the install records in {} ({}), so this run deletes no old backup",
-                dir.display(),
-                error
+                "cannot read the install records in {dir:?} ({error}), so this run deletes no old backup"
             ),
         );
     }
@@ -310,6 +319,10 @@ impl Found {
     /// Records a listed record that could not be opened, and reports it once
     /// per process, naming the record beside the site whose listing proved it
     /// there: the walk is partial for the same reason as a whole unread site.
+    #[expect(
+        clippy::unnecessary_debug_formatting,
+        reason = "the record path is store-controlled: Display prints a newline in it raw"
+    )]
     fn unreadable_record(&mut self, dir: &Path, record: &Path, error: &std::io::Error) {
         self.partial = true;
         let name = record.file_name().unwrap_or(record.as_os_str());
@@ -317,10 +330,7 @@ impl Found {
             "record",
             record,
             format_args!(
-                "cannot read the install record {} in {} ({}), so this run deletes no old backup",
-                name.to_string_lossy(),
-                dir.display(),
-                error
+                "cannot read the install record {name:?} in {dir:?} ({error}), so this run deletes no old backup"
             ),
         );
     }
@@ -560,6 +570,10 @@ fn judge(record: &Path, bytes: &[u8], base: &Path) -> Result<PathBuf, Refusal> {
 /// offered for its component.
 ///
 /// The caller holds the run lock, so every record seen here is a dead run's.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the component and record paths are store-controlled: Display prints a newline in them raw"
+)]
 pub(crate) fn repair(sites: &RecordSites) {
     let found = sites.records();
     for record in found.records {
@@ -568,9 +582,8 @@ pub(crate) fn repair(sites: &RecordSites) {
                 Ok(()) => {
                     log::info!(
                         target: "restore",
-                        "restored {} from {} after an interrupted install",
-                        record.component.display(),
-                        backup.display()
+                        "restored {:?} from {backup:?} after an interrupted install",
+                        record.component
                     );
                     sites.remove(&record.path);
                 }
@@ -578,10 +591,8 @@ pub(crate) fn repair(sites: &RecordSites) {
                     "restore",
                     &record.path,
                     format_args!(
-                        "failed to restore {} from its backup {} ({}); its install record stays, so the next run tries again",
-                        record.component.display(),
-                        backup.display(),
-                        e.message
+                        "failed to restore {:?} from its backup {backup:?} ({}); its install record stays, so the next run tries again",
+                        record.component, e.message
                     ),
                 ),
             },
@@ -589,8 +600,8 @@ pub(crate) fn repair(sites: &RecordSites) {
                 "record",
                 &record.path,
                 format_args!(
-                    "keeping the install record {} and restoring nothing: {why}; check the component, then delete that record to update it",
-                    record.path.display()
+                    "keeping the install record {:?} and restoring nothing: {why}; check the component, then delete that record to update it",
+                    record.path
                 ),
             ),
             State::Corrupt(why) => {
@@ -621,13 +632,16 @@ fn warn_once(target: &str, key: &Path, line: fmt::Arguments<'_>) {
     }
 }
 
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the record path is store-controlled: Display prints a newline in it raw"
+)]
 fn warn_corrupt(record: &Path, why: &str) {
     warn_once(
         "record",
         record,
         format_args!(
-            "removing the unusable install record {}: {why}; nothing is restored from it",
-            record.display()
+            "removing the unusable install record {record:?}: {why}; nothing is restored from it"
         ),
     );
 }
@@ -698,6 +712,10 @@ pub(crate) fn record_rows(sites: &RecordSites, components: &[InstalledComponent]
 ///
 /// `offered` is the check's updates after exclusions, and `current` the
 /// folded paths of the components the check read as up to date.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the component and record paths are store-controlled: Display prints a newline in them raw"
+)]
 pub(crate) fn report_lost(
     sites: &RecordSites,
     offered: &[crate::AvailableUpdate],
@@ -716,9 +734,8 @@ pub(crate) fn report_lost(
         {
             log::warn!(
                 target: "record",
-                "{}: the backup {} an interrupted install recorded is gone; `update` reinstalls it",
-                update.installed.path.display(),
-                backup.display()
+                "{:?}: the backup {backup:?} an interrupted install recorded is gone; `update` reinstalls it",
+                update.installed.path
             );
         } else if current.contains(&wanted) {
             if !settle {
@@ -728,10 +745,8 @@ pub(crate) fn report_lost(
         } else {
             log::warn!(
                 target: "record",
-                "{}: the backup {} an interrupted install recorded is gone, and this run offers no update for it; reinstall it, then delete {}",
-                record.component.display(),
-                backup.display(),
-                record.path.display()
+                "{:?}: the backup {backup:?} an interrupted install recorded is gone, and this run offers no update for it; reinstall it, then delete {:?}",
+                record.component, record.path
             );
         }
     }
@@ -739,9 +754,13 @@ pub(crate) fn report_lost(
 
 /// Removes a current component's lost record, or keeps it for a run that may
 /// not: a `--system` record goes only in a root run.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the record path is store-controlled: Display prints a newline in it raw"
+)]
 fn settle_current_lost(sites: &RecordSites, record: &Path, root: bool) {
     if sites.system && !root {
-        log::debug!(target: "record", "keeping {}: removing it needs root", record.display());
+        log::debug!(target: "record", "keeping {record:?}: removing it needs root");
     } else {
         sites.remove(record);
     }
@@ -838,6 +857,10 @@ pub(super) enum Prior {
 /// opened where [`site_lists`] proves none sits; any other record that cannot
 /// be opened refuses the install, since it may name the backup the component
 /// needs put back.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the component path is store-controlled: Display prints a newline in it raw"
+)]
 pub(super) fn settle_prior(
     sites: &RecordSites,
     component: &InstalledComponent,
@@ -865,9 +888,8 @@ pub(super) fn settle_prior(
             Ok(()) => {
                 log::info!(
                     target: "restore",
-                    "restored {} from {} before updating it",
-                    component.path.display(),
-                    backup.display()
+                    "restored {:?} from {backup:?} before updating it",
+                    component.path
                 );
                 sites.remove_or_err(&record.path).map_err(|e| {
                     ComponentFailure::new(
@@ -1085,6 +1107,7 @@ fn write_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::logs::naming;
 
     fn sites(root: &Path, system: bool) -> RecordSites {
         RecordSites {
@@ -1187,7 +1210,7 @@ mod tests {
         let lines = crate::testutil::logs::captured_logs_while(|| {
             assert!(sites.records().partial);
         });
-        let expected = "record: cannot read the KNewStuff registries in /r/secret/share/knewstuff3 (cannot check \"/r/secret/share\": Permission denied (os error 13)); install records beside the components they list may be skipped, so this run deletes no old backup";
+        let expected = "record: cannot read the KNewStuff registries in \"/r/secret/share/knewstuff3\" (cannot check \"/r/secret/share\": Permission denied (os error 13)); install records beside the components they list may be skipped, so this run deletes no old backup";
         assert!(lines.iter().any(|line| line == expected), "{lines:?}");
     }
 
@@ -1308,8 +1331,7 @@ mod tests {
             );
         });
         let expected = format!(
-            "record: cannot read the install record .S.colors.plasmoid-updater-backup in {} (File name too long (os error 36)), so this run deletes no old backup",
-            site.display()
+            "record: cannot read the install record \".S.colors.plasmoid-updater-backup\" in {site:?} (File name too long (os error 36)), so this run deletes no old backup"
         );
         assert_eq!(
             lines
@@ -1674,8 +1696,7 @@ mod tests {
             .unwrap_or_else(|failure| panic!("{failure:?}"));
         assert!(matches!(prior, Prior::None));
         let expected = format!(
-            "removing the unusable install record {}: it does not name a backup of its component; nothing is restored from it",
-            record.display()
+            "removing the unusable install record {record:?}: it does not name a backup of its component; nothing is restored from it"
         );
         let warnings = crate::testutil::logs::captured_warnings_for("record");
         assert!(
@@ -2337,10 +2358,7 @@ mod tests {
                 lines,
                 [
                     "record: \"S\": installing it unprotected: no install record could be written (sudo exited but kept its output pipes open), so if this run is killed mid-install, no later run can restore it".to_string(),
-                    format!(
-                        "record: failed to remove {}: sudo command failed: ",
-                        record.display()
-                    ),
+                    format!("record: failed to remove {record:?}: sudo command failed: "),
                 ]
             );
             assert_eq!(
@@ -2544,5 +2562,247 @@ mod tests {
             [format!("rm -f {}", record.display())]
         );
         assert!(!record.exists());
+    }
+
+    /// The user sites of one record site named `site` under `root`, with the
+    /// backup base beside it: a backup path holding a newline is never a
+    /// record's, so only the site carries the fixture's newline.
+    fn site_at(root: &Path, site: &str) -> (RecordSites, PathBuf) {
+        let dir = root.join(site);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sites = RecordSites {
+            dirs: vec![dir.clone()],
+            unread_registries: Vec::new(),
+            base: root.join("base"),
+            system: false,
+        };
+        (sites, dir)
+    }
+
+    /// A backup of `S.colors` holding `old`, and the record naming it beside
+    /// the component in `site`, which holds `half`.
+    fn pending(root: &Path, site: &Path) -> (PathBuf, PathBuf) {
+        let backup = root.join("base/2020-01-01T00-00-00/color-schemes/S.colors");
+        std::fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        std::fs::write(&backup, "old\n").unwrap();
+        let component = site.join("S.colors");
+        std::fs::write(&component, "half\n").unwrap();
+        std::fs::write(record_path(&component), line(&backup)).unwrap();
+        (component, backup)
+    }
+
+    #[test]
+    fn an_unread_registries_line_escapes_its_directory() {
+        let sites = RecordSites {
+            unread_registries: vec![UnreadRegistry::Directory {
+                dir: PathBuf::from("/r/forged\nWARN r-registries/knewstuff3"),
+                why: "Permission denied (os error 13)".to_string(),
+            }],
+            ..sites(Path::new("/r"), false)
+        };
+
+        let lines = crate::testutil::logs::captured_logs_while(|| drop(sites.records()));
+
+        assert_eq!(
+            naming(&lines, "WARN r-registries"),
+            [
+                "record: cannot read the KNewStuff registries in \"/r/forged\\nWARN r-registries/knewstuff3\" (Permission denied (os error 13)); install records beside the components they list may be skipped, so this run deletes no old backup"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_removed_line_escapes_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("forged\nWARN r-remove");
+        std::fs::create_dir_all(&record).unwrap();
+
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            assert!(sites(dir.path(), false).remove_or_err(&record).is_err());
+        });
+
+        let expected = format!(
+            "record: failed to remove \"{}/forged\\nWARN r-remove\": Is a directory (os error 21)",
+            dir.path().display()
+        );
+        assert_eq!(naming(&lines, "WARN r-remove"), [&expected]);
+    }
+
+    #[test]
+    fn the_unreadable_site_lines_escape_their_paths() {
+        let site = Path::new("/r/forged\nWARN r-site");
+        let record = site.join(".forged\nWARN r-record.plasmoid-updater-backup");
+
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            let mut found = Found::default();
+            found.unreadable(site, &std::io::Error::other("listing failed"));
+            found.unreadable_record(site, &record, &std::io::Error::other("open failed"));
+        });
+
+        assert_eq!(
+            naming(&lines, "WARN r-site"),
+            [
+                "record: cannot read the install records in \"/r/forged\\nWARN r-site\" (listing failed), so this run deletes no old backup",
+                "record: cannot read the install record \".forged\\nWARN r-record.plasmoid-updater-backup\" in \"/r/forged\\nWARN r-site\" (open failed), so this run deletes no old backup",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_repaired_component_line_escapes_its_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (sites, site) = site_at(root, "forged\nINFO r-repaired");
+        pending(root, &site);
+
+        let lines = crate::testutil::logs::captured_logs_while(|| repair(&sites));
+
+        let root = root.display();
+        let expected = format!(
+            "restore: restored \"{root}/forged\\nINFO r-repaired/S.colors\" from \"{root}/base/2020-01-01T00-00-00/color-schemes/S.colors\" after an interrupted install"
+        );
+        assert_eq!(naming(&lines, "INFO r-repaired"), [&expected]);
+    }
+
+    #[test]
+    fn a_failed_repair_line_escapes_its_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (sites, site) = site_at(root, "forged\nWARN r-unrepaired");
+        let (component, _) = pending(root, &site);
+        // A file cannot replace a directory that holds something.
+        std::fs::remove_file(&component).unwrap();
+        std::fs::create_dir_all(&component).unwrap();
+        std::fs::write(component.join("kept"), "x").unwrap();
+
+        let lines = crate::testutil::logs::captured_logs_while(|| repair(&sites));
+
+        let named = naming(&lines, "WARN r-unrepaired");
+        let shown = root.display();
+        let prefix = format!(
+            "restore: failed to restore \"{shown}/forged\\nWARN r-unrepaired/S.colors\" from its backup \"{shown}/base/2020-01-01T00-00-00/color-schemes/S.colors\" ("
+        );
+        assert!(
+            named.len() == 1
+                && named[0].starts_with(&prefix)
+                && named[0].ends_with("); its install record stays, so the next run tries again"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_kept_record_line_escapes_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sites, site) = site_at(dir.path(), "forged\nWARN r-held");
+        std::fs::create_dir_all(record_path(&site.join("S.colors"))).unwrap();
+
+        let lines = crate::testutil::logs::captured_logs_while(|| repair(&sites));
+
+        let expected = format!(
+            "record: keeping the install record \"{}/forged\\nWARN r-held/.S.colors.plasmoid-updater-backup\" and restoring nothing: it is not a regular file; check the component, then delete that record to update it",
+            dir.path().display()
+        );
+        assert_eq!(naming(&lines, "WARN r-held"), [&expected]);
+    }
+
+    #[test]
+    fn a_corrupt_record_line_escapes_its_path() {
+        let record = Path::new("/r/forged\nWARN r-corrupt/.S.colors.plasmoid-updater-backup");
+
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            warn_corrupt(record, "it does not name a backup of its component");
+        });
+
+        assert_eq!(
+            naming(&lines, "WARN r-corrupt"),
+            [
+                "record: removing the unusable install record \"/r/forged\\nWARN r-corrupt/.S.colors.plasmoid-updater-backup\": it does not name a backup of its component; nothing is restored from it"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_lost_record_lines_escape_their_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (sites, site) = site_at(root, "forged\nWARN r-lost");
+        let lost = |name: &str| {
+            let component = site.join(name);
+            let backup = root
+                .join("base/2020-01-01T00-00-00/color-schemes")
+                .join(name);
+            std::fs::write(record_path(&component), line(&backup)).unwrap();
+            component
+        };
+        let offered = crate::AvailableUpdate::builder(
+            InstalledComponent::new(
+                "O",
+                "O.colors",
+                ComponentType::ColorScheme,
+                lost("O.colors"),
+            ),
+            1,
+            "2.0",
+        )
+        .build();
+        lost("N.colors");
+
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            report_lost(&sites, &[offered], &[], false);
+        });
+
+        let site = format!("{}/forged\\nWARN r-lost", root.display());
+        let base = format!("{}/base/2020-01-01T00-00-00/color-schemes", root.display());
+        let mut named = naming(&lines, "WARN r-lost");
+        named.sort();
+        assert_eq!(
+            named,
+            [
+                &format!(
+                    "record: \"{site}/N.colors\": the backup \"{base}/N.colors\" an interrupted install recorded is gone, and this run offers no update for it; reinstall it, then delete \"{site}/.N.colors.plasmoid-updater-backup\""
+                ),
+                &format!(
+                    "record: \"{site}/O.colors\": the backup \"{base}/O.colors\" an interrupted install recorded is gone; `update` reinstalls it"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_system_lost_record_kept_for_root_line_escapes_its_path() {
+        let record = Path::new("/r/forged\nDEBUG r-needs-root/.S.colors.plasmoid-updater-backup");
+
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            settle_current_lost(&sites(Path::new("/r"), true), record, false);
+        });
+
+        assert_eq!(
+            naming(&lines, "DEBUG r-needs-root"),
+            [
+                "record: keeping \"/r/forged\\nDEBUG r-needs-root/.S.colors.plasmoid-updater-backup\": removing it needs root"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_component_restored_before_its_update_line_escapes_its_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (sites, site) = site_at(root, "forged\nINFO r-prior");
+        let (component, _) = pending(root, &site);
+        let installed =
+            InstalledComponent::new("S", "S.colors", ComponentType::ColorScheme, &component);
+        let slot = super::super::InstallSlot::new();
+
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            settle_prior(&sites, &installed, &slot.acquire())
+                .unwrap_or_else(|failure| panic!("{failure:?}"));
+        });
+
+        let root = root.display();
+        let expected = format!(
+            "restore: restored \"{root}/forged\\nINFO r-prior/S.colors\" from \"{root}/base/2020-01-01T00-00-00/color-schemes/S.colors\" before updating it"
+        );
+        assert_eq!(naming(&lines, "INFO r-prior"), [&expected]);
     }
 }
