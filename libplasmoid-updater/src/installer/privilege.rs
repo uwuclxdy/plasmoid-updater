@@ -107,7 +107,8 @@ pub(crate) fn run_sudo_reading_os(args: &[&OsStr]) -> Result<String, ComponentFa
 /// running at it is given up as [`give_up`] does. A pipe still held at the
 /// grace past the exit ends the command's group through
 /// [`super::install::end_leftover_group`], and the failure says the pipes
-/// stayed open.
+/// stayed open and marks `kept_pipes_open`, so the install line names the
+/// process the command started rather than the command.
 fn run_reading_bounded(
     command: &mut Command,
     tool: &str,
@@ -151,6 +152,7 @@ fn run_reading_bounded(
             format!("{tool} exited but kept its output pipes open"),
         );
         failure.process_may_still_run = true;
+        failure.kept_pipes_open = true;
         return Err(failure);
     }
     let mut drained = drained.into_iter();

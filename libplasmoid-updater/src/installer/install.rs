@@ -1240,7 +1240,9 @@ fn observe_kill(
 /// group closes its pipes and both readers finish. The readers are joined with
 /// a bound, because a descendant that survived the grace would otherwise keep
 /// the run waiting. A killed run sets `process_may_still_run` unless
-/// [`Observed::verdict`] finds the tool gone.
+/// [`Observed::verdict`] finds the tool gone. A child that exits while a
+/// descendant keeps the pipes open is the kept-pipes case: the tool is gone
+/// but the descendant may not be, so the failure marks `kept_pipes_open` too.
 pub(super) fn run_with_timeout(
     command: &mut std::process::Command,
     route: Route,
@@ -1274,6 +1276,7 @@ pub(super) fn run_with_timeout(
                     let mut failure =
                         install_failure(format!("{tool} exited but kept its output pipes open"));
                     failure.process_may_still_run = true;
+                    failure.kept_pipes_open = true;
                     return Err(failure);
                 }
                 let mut drained = drained.into_iter();
@@ -2515,6 +2518,22 @@ pub(in crate::installer) mod tests {
             .output()
             .unwrap();
         String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// Asserts that `sudo` resolves to the fake `PU_TEST_FAKE_SUDO` names and
+    /// that the kernel runs it: a spawn of a fake on a `noexec` mount is
+    /// refused and runs the next `sudo` on `PATH`, while dash's `command -v`
+    /// still names the fake.
+    fn assert_fake_sudo_runs(hazard: &str) {
+        let fake = std::env::var("PU_TEST_FAKE_SUDO").unwrap();
+        assert_eq!(resolved("sudo"), fake, "a real sudo would run {hazard}");
+        let ran = std::process::Command::new(&fake)
+            .args(["-n", "true"])
+            .status();
+        assert!(
+            ran.as_ref().is_ok_and(std::process::ExitStatus::success),
+            "the fake sudo at {fake} does not run, so a real sudo would run {hazard}: {ran:?}"
+        );
     }
 
     /// Runs this test binary with only `test_name` in it, under an environment
@@ -3823,16 +3842,14 @@ exit 0
         );
     }
 
-    /// Kills the process whose pid `pid_file` holds, waits for it to go, and
-    /// returns whether it was still running. A fake writes that file when it
-    /// starts, so a file that is not there yet is waited for up to five seconds
-    /// rather than read at once.
-    pub(in crate::installer) fn stop_recorded(pid_file: &Path) -> bool {
+    /// The pid a fake recorded at `pid_file`, waiting up to five seconds for
+    /// it to write one.
+    fn recorded_pid(pid_file: &Path) -> i32 {
         let written_by = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let pid: i32 = loop {
+        loop {
             let problem = match std::fs::read_to_string(pid_file) {
                 Ok(recorded) => match recorded.trim().parse() {
-                    Ok(pid) => break pid,
+                    Ok(pid) => return pid,
                     Err(e) => format!("{}: {e}", pid_file.display()),
                 },
                 Err(e) => format!("{}: {e}", pid_file.display()),
@@ -3842,7 +3859,29 @@ exit 0
                 "the fake never recorded a usable pid at {problem}"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
-        };
+        }
+    }
+
+    /// [`stop_recorded`]'s answer after the bound the pre-existing held-pipes
+    /// test gives the give-up's group `SIGKILL`: the signal reaches a group
+    /// member asynchronously, so a holder read the instant the test child
+    /// exits can still be running for a correct give-up. A holder that
+    /// outlives the give-up stays past the bound and is still answered.
+    fn stop_recorded_after_grace(pid_file: &Path) -> bool {
+        let pid = recorded_pid(pid_file);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while process_running(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        stop_recorded(pid_file)
+    }
+
+    /// Kills the process whose pid `pid_file` holds, waits for it to go, and
+    /// returns whether it was still running. A fake writes that file when it
+    /// starts, so a file that is not there yet is waited for up to five seconds
+    /// rather than read at once.
+    pub(in crate::installer) fn stop_recorded(pid_file: &Path) -> bool {
+        let pid = recorded_pid(pid_file);
         let running = process_running(pid);
         let _ = nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGKILL);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -3861,6 +3900,19 @@ exit 0
             done.exists(),
             String::from_utf8_lossy(&output.stderr),
         );
+    }
+
+    /// Whether the fake's recorded holder outlived the give-up. When the child
+    /// died before its fake recorded a pid, its own stderr names the cause (a
+    /// guard that fired first, a refused `sudo`) instead of a missing pid
+    /// reported five seconds later.
+    fn holder_survived(holder: &Path, output: &std::process::Output, done: &Path) -> bool {
+        if !holder.exists() {
+            assert_child_done(output, done);
+        }
+        let survived = stop_recorded_after_grace(holder);
+        assert_child_done(output, done);
+        survived
     }
 
     /// A tool that exits while a process of its group still holds the output
@@ -3987,6 +4039,285 @@ exit 0
         );
     }
 
+    /// The whole install failure line a kept-pipes failure composes, with the
+    /// backup path in the form the line prints it.
+    fn kept_pipes_line(tool: &str, backup: &Path) -> String {
+        format!(
+            "install failed ({tool} exited but kept its output pipes open), and a process it started may still be running; the backup was kept at {}",
+            backup.display()
+        )
+    }
+
+    /// A fake `sudo` that runs its command as itself, keeping the fake tool in
+    /// the process group and on the output pipes `run_with_timeout` gave the
+    /// spawn.
+    const EXEC_SUDO: &str = "#!/bin/sh\nif [ \"$1\" = -n ]; then shift; fi\nexec \"$@\"\n";
+
+    /// A fake `kpackagetool6` that exits at once while a background process of
+    /// its group holds its output pipes open past the grace.
+    const KPACKAGETOOL_KEPT_PIPES: &str =
+        "#!/bin/sh\nsleep 30 &\necho $! > \"$PU_TEST_HOLDER_PID\"\nexit 0\n";
+
+    const KPACKAGETOOL_KEPT_PIPES_CHILD: &str =
+        "installer::install::tests::a_kpackagetool6_kept_pipes_failure_names_a_process_it_started";
+
+    /// The `kpackagetool6` kept-pipes arm's failure composes a line naming the
+    /// process the tool started, and the backup is kept, never restored over
+    /// that process.
+    #[test]
+    fn a_kpackagetool6_kept_pipes_failure_names_a_process_it_started() {
+        if std::env::var_os("PU_TEST_KPACKAGETOOL_KEPT_PIPES_CHILD").is_some() {
+            let root = PathBuf::from(std::env::var("PU_TEST_ROOT").unwrap());
+            let backup = root.join("backup");
+            let component = widget_at(&root.join("component"), "org.test.widget");
+            let slot = super::super::InstallSlot::new();
+
+            assert_fake_sudo_runs("kpackagetool6 --global");
+            let failure =
+                install_via_kpackagetool(&root.join("package"), &component, true).unwrap_err();
+            assert!(
+                failure.process_may_still_run,
+                "a tool whose output pipes a process kept open was read as gone: {}",
+                failure.message
+            );
+            let refusal = super::super::handle_installation_failure(
+                &backup,
+                &component,
+                &failure,
+                &slot.acquire(),
+            )
+            .unwrap_err();
+            std::fs::write(std::env::var_os("PU_TEST_LINE").unwrap(), refusal.message).unwrap();
+            std::fs::write(std::env::var_os("PU_TEST_CHILD_DONE").unwrap(), b"ok").unwrap();
+            return;
+        }
+
+        if privilege::is_root() {
+            return; // root runs the tool without sudo
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake_sudo = bin.join("sudo");
+        write_script(&fake_sudo, EXEC_SUDO);
+        write_script(&bin.join("kpackagetool6"), KPACKAGETOOL_KEPT_PIPES);
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(root.join("package")).unwrap();
+        std::fs::write(
+            root.join("package").join("metadata.json"),
+            r#"{"KPlugin": {"Id": "org.test.widget"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("component")).unwrap();
+        std::fs::write(root.join("component").join("marker"), b"being written").unwrap();
+        std::fs::create_dir_all(root.join("backup")).unwrap();
+        std::fs::write(root.join("backup").join("marker"), b"old").unwrap();
+        let holder = dir.path().join("holder.pid");
+        let line = dir.path().join("line");
+        let done = dir.path().join("child-done");
+
+        let output = run_child(
+            KPACKAGETOOL_KEPT_PIPES_CHILD,
+            &bin,
+            &[
+                ("PU_TEST_KPACKAGETOOL_KEPT_PIPES_CHILD", "1"),
+                ("PU_TEST_ROOT", root.to_str().unwrap()),
+                ("PU_TEST_HOLDER_PID", holder.to_str().unwrap()),
+                ("PU_TEST_LINE", line.to_str().unwrap()),
+                ("PU_TEST_CHILD_DONE", done.to_str().unwrap()),
+                ("PU_TEST_FAKE_SUDO", fake_sudo.to_str().unwrap()),
+            ],
+        );
+
+        let survived = holder_survived(&holder, &output, &done);
+        assert!(!survived, "the pipe holder survived the give-up");
+        assert_eq!(
+            std::fs::read_to_string(&line).unwrap(),
+            kept_pipes_line("kpackagetool6", &root.join("backup")),
+            "the kept-pipes arm did not name the process the tool started"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("component").join("marker")).unwrap(),
+            "being written",
+            "the backup was restored over a tree a process may still be writing"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("backup").join("marker")).unwrap(),
+            "old",
+            "the kept backup changed"
+        );
+    }
+
+    /// A fake `sudo` that leaves a background process of its group holding its
+    /// output pipes open when asked to `cp`, and succeeds otherwise.
+    const SUDO_CP_KEPT_PIPES: &str = r#"#!/bin/sh
+if [ "$1" = -n ]; then shift; fi
+if [ "$1" = cp ]; then
+  sleep 30 &
+  echo $! > "$PU_TEST_HOLDER_PID"
+  exit 0
+fi
+exit 0
+"#;
+
+    const SUDO_CP_KEPT_PIPES_CHILD: &str =
+        "installer::install::tests::a_sudo_cp_kept_pipes_failure_names_a_process_it_started";
+
+    /// The `sudo cp` kept-pipes arm, reached through a single-file install,
+    /// composes a line naming the process sudo started. The fake runs no
+    /// command, so nothing is written under the system path.
+    #[test]
+    fn a_sudo_cp_kept_pipes_failure_names_a_process_it_started() {
+        if std::env::var_os("PU_TEST_SUDO_CP_KEPT_PIPES_CHILD").is_some() {
+            let root = PathBuf::from(std::env::var("PU_TEST_ROOT").unwrap());
+            let backup = root.join("backup");
+            let component = widget_at(&root.join("component"), "org.test.widget");
+            let slot = super::super::InstallSlot::new();
+
+            assert_fake_sudo_runs("against a system path");
+            let failure = atomic_install_file(
+                &root.join("source"),
+                Path::new("/usr/share/plasmoid-updater-kept-pipes/FakeScheme.colors"),
+            )
+            .unwrap_err();
+            assert!(
+                failure.process_may_still_run,
+                "a sudo whose output pipes a process kept open was read as gone: {}",
+                failure.message
+            );
+            let refusal = super::super::handle_installation_failure(
+                &backup,
+                &component,
+                &failure,
+                &slot.acquire(),
+            )
+            .unwrap_err();
+            std::fs::write(std::env::var_os("PU_TEST_LINE").unwrap(), refusal.message).unwrap();
+            std::fs::write(std::env::var_os("PU_TEST_CHILD_DONE").unwrap(), b"ok").unwrap();
+            return;
+        }
+
+        if privilege::is_root() {
+            return; // root copies without sudo
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake_sudo = bin.join("sudo");
+        write_script(&fake_sudo, SUDO_CP_KEPT_PIPES);
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("source"), b"[Colors:View]\n").unwrap();
+        let holder = dir.path().join("holder.pid");
+        let line = dir.path().join("line");
+        let done = dir.path().join("child-done");
+
+        let output = run_child(
+            SUDO_CP_KEPT_PIPES_CHILD,
+            &bin,
+            &[
+                ("PU_TEST_SUDO_CP_KEPT_PIPES_CHILD", "1"),
+                ("PU_TEST_ROOT", root.to_str().unwrap()),
+                ("PU_TEST_HOLDER_PID", holder.to_str().unwrap()),
+                ("PU_TEST_LINE", line.to_str().unwrap()),
+                ("PU_TEST_CHILD_DONE", done.to_str().unwrap()),
+                ("PU_TEST_FAKE_SUDO", fake_sudo.to_str().unwrap()),
+            ],
+        );
+
+        let survived = holder_survived(&holder, &output, &done);
+        assert!(!survived, "the pipe holder survived the give-up");
+        assert_eq!(
+            std::fs::read_to_string(&line).unwrap(),
+            kept_pipes_line("sudo", &root.join("backup")),
+            "the kept-pipes arm did not name the process sudo started"
+        );
+    }
+
+    /// A fake `sudo` that leaves a background process of its group holding its
+    /// output pipes open for `mv --exchange`, and succeeds otherwise.
+    const SUDO_EXCHANGE_KEPT_PIPES: &str = r#"#!/bin/sh
+if [ "$1" = -n ]; then shift; fi
+if [ "$1" = env ] && [ "$3" = mv ] && [ "$4" = --exchange ]; then
+  sleep 30 &
+  echo $! > "$PU_TEST_HOLDER_PID"
+  exit 0
+fi
+exit 0
+"#;
+
+    const SUDO_EXCHANGE_KEPT_PIPES_CHILD: &str =
+        "installer::install::tests::a_sudo_exchange_kept_pipes_failure_names_a_process_it_started";
+
+    /// The `sudo mv --exchange` kept-pipes arm, reached through a directory
+    /// install, composes a line naming the process sudo started. The fake runs
+    /// no command, so nothing is written under the system path.
+    #[test]
+    fn a_sudo_exchange_kept_pipes_failure_names_a_process_it_started() {
+        if std::env::var_os("PU_TEST_SUDO_EXCHANGE_KEPT_PIPES_CHILD").is_some() {
+            let root = PathBuf::from(std::env::var("PU_TEST_ROOT").unwrap());
+            let backup = root.join("backup");
+            let component = widget_at(&root.join("component"), "org.test.widget");
+            let slot = super::super::InstallSlot::new();
+
+            assert_fake_sudo_runs("against a system path");
+            let failure =
+                atomic_install_dir(&root.join("source"), Path::new("/usr/share")).unwrap_err();
+            assert!(
+                failure.process_may_still_run,
+                "a sudo mv whose output pipes a process kept open was read as gone: {}",
+                failure.message
+            );
+            let refusal = super::super::handle_installation_failure(
+                &backup,
+                &component,
+                &failure,
+                &slot.acquire(),
+            )
+            .unwrap_err();
+            std::fs::write(std::env::var_os("PU_TEST_LINE").unwrap(), refusal.message).unwrap();
+            std::fs::write(std::env::var_os("PU_TEST_CHILD_DONE").unwrap(), b"ok").unwrap();
+            return;
+        }
+
+        if privilege::is_root() {
+            return; // root exchanges without sudo
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake_sudo = bin.join("sudo");
+        write_script(&fake_sudo, SUDO_EXCHANGE_KEPT_PIPES);
+        write_script(&bin.join("mv"), EXCHANGE_MV);
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(root.join("source")).unwrap();
+        std::fs::write(root.join("source").join("new.txt"), b"new").unwrap();
+        let holder = dir.path().join("holder.pid");
+        let line = dir.path().join("line");
+        let done = dir.path().join("child-done");
+
+        let output = run_child(
+            SUDO_EXCHANGE_KEPT_PIPES_CHILD,
+            &bin,
+            &[
+                ("PU_TEST_SUDO_EXCHANGE_KEPT_PIPES_CHILD", "1"),
+                ("PU_TEST_ROOT", root.to_str().unwrap()),
+                ("PU_TEST_HOLDER_PID", holder.to_str().unwrap()),
+                ("PU_TEST_LINE", line.to_str().unwrap()),
+                ("PU_TEST_CHILD_DONE", done.to_str().unwrap()),
+                ("PU_TEST_FAKE_SUDO", fake_sudo.to_str().unwrap()),
+            ],
+        );
+
+        let survived = holder_survived(&holder, &output, &done);
+        assert!(!survived, "the pipe holder survived the give-up");
+        assert_eq!(
+            std::fs::read_to_string(&line).unwrap(),
+            kept_pipes_line("sudo mv", &root.join("backup")),
+            "the kept-pipes arm did not name the process sudo started"
+        );
+    }
+
     #[test]
     fn the_verdict_counts_a_tool_gone_only_on_a_positive_check() {
         use Probe::{Alive, Denied, Empty, Unknown};
@@ -4059,6 +4390,7 @@ exit 0
             let component = widget_at(&root.join("component"), "org.test.widget");
             let slot = super::super::InstallSlot::new();
 
+            assert_fake_sudo_runs("kpackagetool6 --global");
             let failure =
                 install_via_kpackagetool(&root.join("package"), &component, true).unwrap_err();
             assert_eq!(failure.message, "kpackagetool6 timed out after 0 s");
@@ -4091,7 +4423,8 @@ exit 0
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        write_script(&bin.join("sudo"), KILLED_SUDO);
+        let fake_sudo = bin.join("sudo");
+        write_script(&fake_sudo, KILLED_SUDO);
         write_script(&bin.join("kpackagetool6"), RECORDED_SLEEPING_KPACKAGETOOL);
         let root = dir.path().join("root");
         std::fs::create_dir_all(root.join("package")).unwrap();
@@ -4116,11 +4449,12 @@ exit 0
                 ("PU_TEST_CHILD_DONE", done.to_str().unwrap()),
                 ("PU_TEST_ROOT", root.to_str().unwrap()),
                 ("PU_TEST_TOOL_PID", tool_pid.to_str().unwrap()),
+                ("PU_TEST_FAKE_SUDO", fake_sudo.to_str().unwrap()),
             ],
         );
 
-        let survived = stop_recorded(&tool_pid);
         assert_child_done(&output, &done);
+        let survived = stop_recorded(&tool_pid);
         assert!(
             !survived,
             "the fake tool outlived the SIGKILL, so the group probe was not empty"

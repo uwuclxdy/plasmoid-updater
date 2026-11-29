@@ -46,12 +46,20 @@ pub(crate) use record::{
 /// plus a human-readable message. The run-level [`crate::Error`] is never
 /// used for a per-component problem.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is a separate fact about a failed step's aftermath that a caller keys on alone"
+)]
 pub(crate) struct ComponentFailure {
     pub kind: FailureKind,
     pub message: String,
     /// A process the failed step started may still be writing the component's
     /// tree, so restoring the backup would race it.
     pub process_may_still_run: bool,
+    /// The step's tool exited, but a process it started held its output pipes
+    /// open past the grace, so the tool's own work ended while what it started
+    /// may still run. The install failure names that process, not the tool.
+    pub kept_pipes_open: bool,
     /// The step was given up at its time bound rather than failing on its own,
     /// so what it was doing when the run ended it is unknown: a write may have
     /// landed or may never land.
@@ -72,6 +80,7 @@ impl ComponentFailure {
             kind,
             message: message.into(),
             process_may_still_run: false,
+            kept_pipes_open: false,
             gave_up_at_bound: false,
             unrecognized_format: false,
             source: None,
@@ -83,6 +92,7 @@ impl ComponentFailure {
             kind,
             message: format!("{}: {source}", path.display()),
             process_may_still_run: false,
+            kept_pipes_open: false,
             gave_up_at_bound: false,
             unrecognized_format: false,
             source: Some(source),
@@ -671,7 +681,9 @@ fn read_installed_version_trusting(
 ///
 /// A tool that survived the kill keeps the tree open; restoring over it would
 /// mix the old and new trees under a writer, so the failure stands, names the
-/// backup to restore from, and leaves it for the next run.
+/// backup to restore from, and leaves it for the next run. The line names the
+/// suspect the failure carries: the process a tool left holding its pipes,
+/// where the wait saw the tool exit, and the tool itself otherwise.
 #[expect(
     clippy::unnecessary_debug_formatting,
     reason = "the backup path is store-controlled: Display prints a newline in it raw"
@@ -688,10 +700,15 @@ fn handle_installation_failure(
             "not restoring {:?}: a process the failed install started may still be writing it; the backup is at {backup_path:?}",
             component.name
         );
+        let suspect = if original_error.kept_pipes_open {
+            "a process it started"
+        } else {
+            "the tool that failed it"
+        };
         return Err(ComponentFailure::new(
             FailureKind::Install,
             format!(
-                "install failed ({}), and the tool that failed it may still be running; the backup was kept at {}",
+                "install failed ({}), and {suspect} may still be running; the backup was kept at {}",
                 original_error.message,
                 backup_path.display()
             ),
