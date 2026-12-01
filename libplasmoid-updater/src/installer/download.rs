@@ -424,11 +424,88 @@ fn listing_timeout(timeout: Duration) -> ComponentFailure {
     )
 }
 
-/// The exact refusal `bsdtar -t` prints for a file libarchive bids no archive
-/// format on. A single-file component's download can be the component file
-/// itself only when its listing fails with exactly this answer; every other
-/// listing failure is an extract failure.
+/// The exact refusal `bsdtar -t` prints for a file libarchive bids no format
+/// on.
 const UNRECOGNIZED_FORMAT: &str = "bsdtar: Error opening archive: Unrecognized archive format";
+
+/// The line `bsdtar` adds once a listing that printed warnings has ended.
+const ERROR_EXIT_DELAYED: &str = "bsdtar: Error exit delayed from previous errors";
+
+/// The closing line `bsdtar -tvv` prints for the mtree reader refusing the
+/// download it bid on, with no filter decoding it: the one answer the raw route
+/// takes as an mtree refusal.
+const MTREE_TRAILER: &str = "Archive Format: mtree,  Compression: none";
+
+/// Whether `line` is the closing line `bsdtar -tvv` prints after a listing whose
+/// open succeeded: the archive format libarchive's bid chose and the filter it
+/// opened. It is printed after every member line, so it is the listing's last
+/// line, and a newline inside one member's own name cannot stand in for it.
+fn is_listing_trailer(line: &str) -> bool {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    line.starts_with("Archive Format: ") && line.contains(",  Compression: ")
+}
+
+/// Every message libarchive 3.8.11's mtree reader prints for a download it read
+/// as an mtree specification and refused, as the fixed head and tail of the
+/// line around the value the message interpolates: the `archive_set_error`
+/// strings of `archive_read_support_format_mtree.c` and `archive_pack_dev.c`.
+/// The tar reader prints `Line too long` too
+/// (`archive_read_support_format_tar.c`), so the messages alone decide nothing:
+/// [`refused_as_mtree`] reads the listing's closing line beside them.
+/// Left out: the allocation and programmer-error messages, which are the parser
+/// failing rather than the specification refused, and the "Can't open", "Could
+/// not fstat", "different type" and "Can't read" ones only a file the reader's
+/// `checkfs` option opens reaches, which `bsdtar` never turns on.
+const MTREE_REFUSALS: &[(&str, &str)] = &[
+    ("Missing type keyword in mtree specification", ""),
+    ("Can't parse line ", ""),
+    ("Line too long", ""),
+    ("/unset shall not contain `='", ""),
+    ("Malformed attribute \"", ")"),
+    ("Symbolic or non-octal mode \"", " unsupported"),
+    ("Unrecognized file type \"", "\"; assuming \"file\""),
+    ("Unrecognized key ", ""),
+    ("incorrect digest length, ignoring", ""),
+    ("invalid digest data, ignoring", ""),
+    ("Unknown format `", "'"),
+    ("Missing number", ""),
+    ("Too many arguments", ""),
+    ("Not enough arguments", ""),
+    ("invalid major number", ""),
+    ("invalid minor number", ""),
+    ("too many fields for format", ""),
+    ("invalid unit number", ""),
+    ("invalid subunit number", ""),
+];
+
+/// Whether a listing failure is the mtree reader refusing the download it bid
+/// on: the listing's last line names the mtree reader with no filter, and every
+/// stderr line is one of [`MTREE_REFUSALS`], after dropping
+/// [`ERROR_EXIT_DELAYED`] when it ends them. The tar reader prints `Line too
+/// long` too, and a compressed stream of mtree text prints the same message
+/// through its filter, so a reader or filter of its own in that line keeps the
+/// extract failure. A line-level refusal (`Can't parse line`, `Line too long`,
+/// `/unset`) closes `Archive Format: (null)`, so it keeps the extract failure
+/// too.
+fn refused_as_mtree(detail: &str, trailer: Option<&str>) -> bool {
+    if trailer != Some(MTREE_TRAILER) {
+        return false;
+    }
+    let mut lines: Vec<&str> = detail.lines().collect();
+    if lines.last() == Some(&ERROR_EXIT_DELAYED) {
+        lines.pop();
+    }
+    !lines.is_empty()
+        && lines.into_iter().all(|line| {
+            line.strip_prefix("bsdtar: ").is_some_and(|message| {
+                MTREE_REFUSALS.iter().any(|&(head, tail)| {
+                    message.len() >= head.len() + tail.len()
+                        && message.starts_with(head)
+                        && message.ends_with(tail)
+                })
+            })
+        })
+}
 
 /// Lists `archive_path`, capping what its lines add up to.
 ///
@@ -439,15 +516,19 @@ const UNRECOGNIZED_FORMAT: &str = "bsdtar: Error opening archive: Unrecognized a
 /// a thread of their own, and the caller waits for each only until the
 /// deadline.
 ///
-/// A file `bsdtar` bids no archive format on is refused with
-/// [`ComponentFailure::unrecognized_format`] set, so a caller can tell that
-/// answer from every other listing failure.
+/// A file `bsdtar` refuses as no archive it can read is returned with
+/// [`ComponentFailure::refused_as_no_archive`] set: libarchive bid no format on
+/// it ([`UNRECOGNIZED_FORMAT`]), or the listing's closing line is
+/// [`MTREE_TRAILER`] and every message is one of [`MTREE_REFUSALS`]. The listing
+/// runs with `-vv` for that closing line; being the listing's last line, it is
+/// held out of the member budget.
 fn list_archive(archive_path: &Path, timeout: Duration) -> Result<(), ComponentFailure> {
     let mut budget = ListingBudget::new();
     let mut child = Command::new("bsdtar")
         // Numeric owners keep the size in the same column whatever user and
-        // group names the archive itself carries.
-        .args(["-t", "-v", "--numeric-owner", "-f"])
+        // group names the archive itself carries; `-vv` adds the closing line
+        // naming the reader and filter the listing used.
+        .args(["-t", "-vv", "--numeric-owner", "-f"])
         .arg(archive_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -471,7 +552,8 @@ fn list_archive(archive_path: &Path, timeout: Duration) -> Result<(), ComponentF
 
     // A listing line carries an untrusted member path, and a pax path of 1 MiB
     // lists as one line, so the reader may hold only three lines (two queued,
-    // one waiting to be sent) beyond the one the budget is judging.
+    // one waiting to be sent) beyond the line the budget is judging and the
+    // held closing line, which carries no member path.
     let (sender, lines) = mpsc::sync_channel(2);
     std::thread::spawn(move || {
         let mut listing = std::io::BufReader::new(stdout);
@@ -489,10 +571,23 @@ fn list_archive(archive_path: &Path, timeout: Duration) -> Result<(), ComponentF
     });
 
     let deadline = Instant::now() + timeout;
+    // A member line starts with its mode column, so only `bsdtar`'s closing
+    // report is trailer-shaped: that line alone is held back from the budget,
+    // and counted if another line follows it.
+    let mut held: Option<String> = None;
+    let mut trailer: Option<String> = None;
     let refusal = loop {
         match lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Ok(line)) => {
-                if let Err(e) = budget.add(&String::from_utf8_lossy(&line)) {
+                let line = String::from_utf8_lossy(&line);
+                if let Some(previous) = held.take()
+                    && let Err(e) = budget.add(&previous)
+                {
+                    break Some(e);
+                }
+                if is_listing_trailer(&line) {
+                    held = Some(line.into_owned());
+                } else if let Err(e) = budget.add(&line) {
                     break Some(e);
                 }
             }
@@ -502,7 +597,12 @@ fn list_archive(archive_path: &Path, timeout: Duration) -> Result<(), ComponentF
                     format!("failed to read the archive listing: {e}"),
                 ));
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(last) = held.take() {
+                    trailer = Some(last.trim_end_matches('\n').to_string());
+                }
+                break None;
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 end_listing(&mut child, group, stderr_reader);
                 return Err(listing_timeout(timeout));
@@ -558,7 +658,12 @@ fn list_archive(archive_path: &Path, timeout: Duration) -> Result<(), ComponentF
                 detail.to_string()
             },
         );
-        failure.unrecognized_format = detail == UNRECOGNIZED_FORMAT;
+        // The download can be the component file itself when the listing
+        // refused it as no archive it can read: libarchive bid no format on
+        // it, or the listing's last line names the mtree reader with no filter
+        // and every message is one of its refusals.
+        failure.refused_as_no_archive =
+            detail == UNRECOGNIZED_FORMAT || refused_as_mtree(detail, trailer.as_deref());
         return Err(failure);
     }
     Ok(())
@@ -890,19 +995,17 @@ mod tests {
         assert_eq!(refusal.kind, FailureKind::Download);
     }
 
-    #[test]
-    fn an_archive_with_more_members_than_the_cap_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
+    /// Builds a `tar.gz` at `dir/many.tar.gz` holding `count` empty members
+    /// named `f`.
+    fn archive_holding_members(dir: &Path, count: usize) -> PathBuf {
+        let src = dir.join("src");
         std::fs::create_dir(&src).unwrap();
         std::fs::write(src.join("f"), b"").unwrap();
-        let names = dir.path().join("names");
-        std::fs::write(&names, "f\n".repeat(MAX_EXTRACTED_MEMBERS as usize + 1)).unwrap();
-        let archive = dir.path().join("many.tar.gz");
+        let names = dir.join("names");
+        std::fs::write(&names, "f\n".repeat(count)).unwrap();
+        let archive = dir.join("many.tar.gz");
         let status = std::process::Command::new("tar")
-            .arg("--create")
-            .arg("--gzip")
-            .arg("--file")
+            .args(["--create", "--gzip", "--file"])
             .arg(&archive)
             .arg("--directory")
             .arg(&src)
@@ -911,6 +1014,13 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "tar failed building the fixture archive");
+        archive
+    }
+
+    #[test]
+    fn an_archive_with_more_members_than_the_cap_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = archive_holding_members(dir.path(), MAX_EXTRACTED_MEMBERS as usize + 1);
 
         let dest = dir.path().join("out");
         let refusal = extract_archive(&archive, &dest).unwrap_err();
@@ -920,6 +1030,82 @@ mod tests {
         assert!(
             !dest.join("f").exists(),
             "the over-cap archive was extracted"
+        );
+    }
+
+    /// The listing's closing line is not a member: an archive holding exactly
+    /// the cap's members still lists.
+    #[test]
+    fn an_archive_at_the_member_cap_still_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = archive_holding_members(dir.path(), MAX_EXTRACTED_MEMBERS as usize);
+
+        list_archive(&archive, bsdtar_timeout())
+            .expect("an archive at the member cap did not list");
+    }
+
+    const TRAILER_LINE_THEN_A_MEMBER_CHILD: &str = "installer::download::tests::a_trailer_shaped_line_before_another_member_counts_against_the_cap";
+
+    /// A fake `bsdtar` that lists 99,999 members, then a trailer-shaped line,
+    /// then one more member: only a listing that counts the trailer-shaped
+    /// line once another line follows it crosses the member cap.
+    const TRAILER_LINE_THEN_A_MEMBER_BSDTAR: &str = r#"#!/bin/sh
+if [ "$1" = "-t" ]; then
+  seq 99999 | sed 's/.*/-rw-r--r--  0 0      0           0 Jan  1  1970 f/'
+  echo "Archive Format: mtree,  Compression: none"
+  echo "-rw-r--r--  0 0      0           0 Jan  1  1970 last"
+  exit 0
+fi
+exec "$PU_TEST_REAL_BSDTAR" "$@"
+"#;
+
+    /// A trailer-shaped line that another line follows is a member of the
+    /// listing, not its closing report, so it counts against the member cap.
+    #[test]
+    fn a_trailer_shaped_line_before_another_member_counts_against_the_cap() {
+        if std::env::var_os("PU_TEST_TRAILER_LINE_THEN_A_MEMBER").is_some() {
+            let root = PathBuf::from(std::env::var("PU_TEST_ROOT").unwrap());
+            let archive = root.join("package.tar");
+
+            let refusal = list_archive(&archive, std::time::Duration::from_secs(30)).unwrap_err();
+
+            assert_eq!(refusal.kind, FailureKind::Extract);
+            assert_eq!(
+                refusal.message,
+                "the archive holds more than the 100000-member cap"
+            );
+            std::fs::write(std::env::var_os("PU_TEST_CHILD_DONE").unwrap(), b"ok").unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_script(&bin.join("bsdtar"), TRAILER_LINE_THEN_A_MEMBER_BSDTAR);
+        write_archive(
+            &root.join("package.tar"),
+            &[("Fake.colors", "[General]\nName=Fake\n")],
+        );
+        let done = root.join("child-done");
+
+        let output = run_child(
+            TRAILER_LINE_THEN_A_MEMBER_CHILD,
+            &bin,
+            &[
+                ("PU_TEST_TRAILER_LINE_THEN_A_MEMBER", "1"),
+                ("PU_TEST_REAL_BSDTAR", real_bsdtar().to_str().unwrap()),
+                ("PU_TEST_ROOT", root.to_str().unwrap()),
+                ("PU_TEST_CHILD_DONE", done.to_str().unwrap()),
+            ],
+        );
+
+        assert!(
+            output.status.success() && done.exists(),
+            "child run failed ({}; body completed: {})\n--- stderr\n{}",
+            output.status,
+            done.exists(),
+            String::from_utf8_lossy(&output.stderr),
         );
     }
 
@@ -1212,6 +1398,178 @@ mod tests {
         );
     }
 
+    /// Every message libarchive 3.8.11's mtree reader prints for a refused
+    /// specification is in [`MTREE_REFUSALS`] with the input that measured it,
+    /// and reads as the reader's refusal beside the mtree trailer. The three
+    /// line-level answers close `Archive Format: (null)` in a real listing and
+    /// stay extract; the trailer test below pins that.
+    #[test]
+    fn the_mtree_readers_refusals_read_as_one() {
+        let delayed = "bsdtar: Error exit delayed from previous errors";
+        for (input, message) in [
+            (
+                "a one-line section header",
+                "bsdtar: Missing type keyword in mtree specification",
+            ),
+            (
+                "a key the reader does not know",
+                "bsdtar: Unrecognized key unknownkey=1",
+            ),
+            (
+                "a file type the reader does not know",
+                "bsdtar: Unrecognized file type \"chr\"; assuming \"file\"",
+            ),
+            ("an absolute path", "bsdtar: Can't parse line 2"),
+            (
+                "a line over the reader's 65536-byte limit",
+                "bsdtar: Line too long",
+            ),
+            (
+                "an unset naming a value",
+                "bsdtar: /unset shall not contain `='",
+            ),
+            (
+                "an attribute with no value",
+                "bsdtar: Malformed attribute \"attr\" (97)",
+            ),
+            (
+                "a symbolic mode",
+                "bsdtar: Symbolic or non-octal mode \"rwx\" unsupported",
+            ),
+            (
+                "a short digest",
+                "bsdtar: incorrect digest length, ignoring",
+            ),
+            ("a non-hex digest", "bsdtar: invalid digest data, ignoring"),
+            (
+                "a device format the reader does not know",
+                "bsdtar: Unknown format `xyz'",
+            ),
+            ("a device with an empty number", "bsdtar: Missing number"),
+            ("a device with four numbers", "bsdtar: Too many arguments"),
+            ("a device with one number", "bsdtar: Not enough arguments"),
+            (
+                "a major number past its bits",
+                "bsdtar: invalid major number",
+            ),
+            (
+                "a minor number past its bits",
+                "bsdtar: invalid minor number",
+            ),
+            (
+                "a device format with three numbers",
+                "bsdtar: too many fields for format",
+            ),
+            ("a bsdos unit past its bits", "bsdtar: invalid unit number"),
+            (
+                "a bsdos subunit past its bits",
+                "bsdtar: invalid subunit number",
+            ),
+        ] {
+            let detail = format!("{message}\n{delayed}");
+            assert!(
+                refused_as_mtree(&detail, Some(MTREE_TRAILER)),
+                "{input}: {detail:?}"
+            );
+            assert!(
+                refused_as_mtree(message, Some(MTREE_TRAILER)),
+                "{input} without bsdtar's closing line: {message:?}"
+            );
+            assert!(
+                !refused_as_mtree(&detail, None),
+                "{input} without the listing's closing line: {detail:?}"
+            );
+        }
+    }
+
+    /// The closing line decides which reader refused and through which filter,
+    /// so a message the tar reader also prints and a compressed stream's mtree
+    /// answer keep the extract failure.
+    #[test]
+    fn the_listing_trailer_decides_the_reader_and_filter() {
+        let detail = "bsdtar: Line too long\nbsdtar: Error exit delayed from previous errors";
+        for (input, trailer) in [
+            ("no closing line", None),
+            (
+                "the tar reader",
+                Some("Archive Format: tar (non-POSIX),  Compression: none"),
+            ),
+            (
+                "no format named",
+                Some("Archive Format: (null),  Compression: none"),
+            ),
+            (
+                "the lz4 filter",
+                Some("Archive Format: mtree,  Compression: lz4"),
+            ),
+            (
+                "the gzip filter",
+                Some("Archive Format: mtree,  Compression: gzip"),
+            ),
+        ] {
+            assert!(!refused_as_mtree(detail, trailer), "{input}");
+        }
+        assert!(refused_as_mtree(detail, Some(MTREE_TRAILER)));
+
+        assert!(is_listing_trailer(MTREE_TRAILER));
+        assert!(is_listing_trailer(&format!("{MTREE_TRAILER}\n")));
+        assert!(is_listing_trailer(
+            "Archive Format: (null),  Compression: none\n"
+        ));
+        for line in [
+            "----------  0 0      0           0 Jan  1  1970 [General]\n",
+            "-rw-r--r--  0 0      0           0 Jan  1  1970 a\n",
+            "",
+        ] {
+            assert!(!is_listing_trailer(line), "{line:?}");
+        }
+    }
+
+    /// Another reader's answer, a mixed one, a message without `bsdtar`'s
+    /// prefix and the mtree reader's own non-refusal failures are no mtree
+    /// refusal.
+    #[test]
+    fn a_refusal_from_another_reader_is_no_mtree_refusal() {
+        for (input, detail) in [
+            (
+                "the unrecognized answer",
+                "bsdtar: Error opening archive: Unrecognized archive format",
+            ),
+            (
+                "a tar's damaged-archive answer",
+                "bsdtar: Damaged tar archive (end-of-archive within a sequence of headers)\n\
+                 bsdtar: Error exit delayed from previous errors",
+            ),
+            (
+                "bsdtar's closing line alone",
+                "bsdtar: Error exit delayed from previous errors",
+            ),
+            (
+                "an mtree message beside another reader's",
+                "bsdtar: Missing type keyword in mtree specification\n\
+                 bsdtar: Damaged tar archive (end-of-archive within a sequence of headers)",
+            ),
+            (
+                "an mtree message without the bsdtar prefix",
+                "Missing type keyword in mtree specification",
+            ),
+            (
+                "the reader's allocation failure",
+                "bsdtar: Can't allocate memory\nbsdtar: Error exit delayed from previous errors",
+            ),
+            (
+                "the reader's checkfs open failure",
+                "bsdtar: Can't open /nonexistent\nbsdtar: Error exit delayed from previous errors",
+            ),
+            ("no stderr", ""),
+        ] {
+            assert!(
+                !refused_as_mtree(detail, Some(MTREE_TRAILER)),
+                "{input}: {detail:?}"
+            );
+        }
+    }
+
     const HUNG_LISTING_CHILD: &str =
         "installer::download::tests::a_listing_that_prints_nothing_is_killed_at_the_bound";
 
@@ -1289,6 +1647,90 @@ exec "$PU_TEST_REAL_BSDTAR" "$@"
                 "a fake bsdtar outlived the bound and is still running"
             );
         }
+    }
+
+    const OVER_CAP_HUNG_LISTING_CHILD: &str =
+        "installer::download::tests::a_member_line_past_the_cap_refuses_before_the_listing_hangs";
+
+    /// A fake `bsdtar` that prints one member line whose size is past the byte
+    /// cap and then hangs: a listing that counts the line as it arrives refuses
+    /// at once, while one that holds it back can only time out.
+    const OVER_CAP_HUNG_LISTING_BSDTAR: &str = r#"#!/bin/sh
+if [ "$1" = "-t" ]; then
+  echo $$ > "$PU_TEST_BSDTAR_PID"
+  echo "-rw-r--r--  0 0      0 3000000000 Jan  1  1970 big"
+  exec sleep 10
+fi
+exec "$PU_TEST_REAL_BSDTAR" "$@"
+"#;
+
+    /// The member cap and the byte cap are judged when each member line
+    /// arrives, so a member's data skip that outlasts the listing's bound
+    /// cannot turn the cap refusal into a timeout.
+    #[test]
+    fn a_member_line_past_the_cap_refuses_before_the_listing_hangs() {
+        if std::env::var_os("PU_TEST_OVER_CAP_HUNG").is_some() {
+            let root = PathBuf::from(std::env::var("PU_TEST_ROOT").unwrap());
+            let archive = root.join("package.tar");
+            let dest = root.join("out");
+            let started = std::time::Instant::now();
+
+            let refusal = extract_archive(&archive, &dest).unwrap_err();
+            let elapsed = started.elapsed();
+
+            assert_eq!(refusal.kind, FailureKind::Extract);
+            assert_eq!(
+                refusal.message,
+                "the archive unpacks to over the 2147483648-byte cap"
+            );
+            assert!(
+                elapsed < within_bound(1),
+                "the cap refusal outlasted the listing's bound: {elapsed:?}"
+            );
+            assert!(
+                !dest.exists(),
+                "an over-cap listing still extracted the archive"
+            );
+            std::fs::write(std::env::var_os("PU_TEST_CHILD_DONE").unwrap(), b"ok").unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_script(&bin.join("bsdtar"), OVER_CAP_HUNG_LISTING_BSDTAR);
+        write_archive(
+            &root.join("package.tar"),
+            &[("Fake.colors", "[General]\nName=Fake\n")],
+        );
+        let tool_pid = root.join("tool-pid");
+        let done = root.join("child-done");
+
+        let output = run_child(
+            OVER_CAP_HUNG_LISTING_CHILD,
+            &bin,
+            &[
+                ("PU_TEST_OVER_CAP_HUNG", "1"),
+                ("PU_TEST_BSDTAR_TIMEOUT_MS", "1000"),
+                ("PU_TEST_REAL_BSDTAR", real_bsdtar().to_str().unwrap()),
+                ("PU_TEST_ROOT", root.to_str().unwrap()),
+                ("PU_TEST_BSDTAR_PID", tool_pid.to_str().unwrap()),
+                ("PU_TEST_CHILD_DONE", done.to_str().unwrap()),
+            ],
+        );
+
+        assert!(
+            output.status.success() && done.exists(),
+            "child run failed ({}; body completed: {})\n--- stderr\n{}",
+            output.status,
+            done.exists(),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            !recorded_still_running(&tool_pid),
+            "the fake bsdtar outlived the cap refusal"
+        );
     }
 
     const ESCAPED_HOLDER_CHILD: &str = "installer::download::tests::a_listing_whose_stdout_an_outside_process_holds_is_refused_at_the_bound";

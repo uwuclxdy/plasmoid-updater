@@ -64,10 +64,12 @@ pub(crate) struct ComponentFailure {
     /// so what it was doing when the run ended it is unknown: a write may have
     /// landed or may never land.
     pub gave_up_at_bound: bool,
-    /// `bsdtar` named no archive format for the file it was asked to list; a
-    /// single-file component's download can be the component file itself only
-    /// when this answer holds and the file carries no archive signature.
-    pub unrecognized_format: bool,
+    /// `bsdtar` refused the file as no archive it could read: libarchive bid no
+    /// format on it, or the listing's last line names the mtree reader with no
+    /// filter and every message is one of that reader's refusals; a single-file
+    /// component's download can be the component file itself only when this
+    /// answer holds and the file carries no archive signature.
+    pub refused_as_no_archive: bool,
     /// The operating system's error, when the failure is one it named. A
     /// caller that must key on the error's kind reads it here instead of from
     /// the rendered message.
@@ -82,7 +84,7 @@ impl ComponentFailure {
             process_may_still_run: false,
             kept_pipes_open: false,
             gave_up_at_bound: false,
-            unrecognized_format: false,
+            refused_as_no_archive: false,
             source: None,
         }
     }
@@ -94,7 +96,7 @@ impl ComponentFailure {
             process_may_still_run: false,
             kept_pipes_open: false,
             gave_up_at_bound: false,
-            unrecognized_format: false,
+            refused_as_no_archive: false,
             source: Some(source),
         }
     }
@@ -344,13 +346,16 @@ fn unpack_download(
     }
     let extracted = download::extract_archive(downloaded_path, &extract_dir);
     // A single-file component's download is the component file itself only
-    // when `bsdtar` names no archive format for it and the file carries no
-    // archive signature: `bsdtar` names none for a truncated or header-damaged
-    // archive either, so its signature makes it fail as an extract failure
-    // instead of being installed as the component file.
+    // when `bsdtar` refused it as no archive it can read (libarchive bid no
+    // format on it, or the listing's last line names the mtree reader with no
+    // filter and every message is one of that reader's refusals) and the file
+    // carries no archive signature: libarchive bids no format on a
+    // truncated or header-damaged archive too, so its signature makes it
+    // fail as an extract failure instead of being installed as the
+    // component file.
     if is_single_file_type
         && let Err(failure) = &extracted
-        && failure.unrecognized_format
+        && failure.refused_as_no_archive
         && !has_archive_magic(downloaded_path)
     {
         if install::is_directory_wallpaper(component) {
@@ -979,6 +984,24 @@ mod tests {
         );
     }
 
+    /// A color scheme whose only complete line is a section header: `bsdtar`
+    /// reads the line as an mtree specification and refuses it, and the file
+    /// carries no archive signature, so the download is the scheme file itself.
+    #[test]
+    fn a_one_line_section_header_installs_as_the_raw_color_scheme() {
+        let root = tempfile::tempdir().unwrap();
+        let download = root.path().join("download");
+        std::fs::write(&download, "[General]\n").unwrap();
+        let dest = root.path().join("installed/FakeScheme.colors");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let temp = root.path().join("work");
+        std::fs::create_dir_all(&temp).unwrap();
+
+        install_raw_download(&download, &color_scheme(&dest), &temp);
+
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "[General]\n");
+    }
+
     #[test]
     fn a_raw_wallpaper_installs_as_the_component_file() {
         let root = tempfile::tempdir().unwrap();
@@ -1314,6 +1337,210 @@ exit 0
         assert_eq!(failure.kind, FailureKind::Extract, "{}", failure.message);
     }
 
+    /// A gzip of a text `bsdtar` reads as an mtree specification both carries
+    /// an archive signature and names the gzip filter in the listing's last
+    /// line, so either keeps it an archive: it fails the component instead of
+    /// installing its decompressed bytes as the component file.
+    #[test]
+    fn a_gzip_of_a_one_line_section_header_fails_the_extract() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = gzip_of(root.path(), "[General]\n");
+        let dest = root.path().join("installed/FakeScheme.colors");
+        let temp = root.path().join("work");
+        std::fs::create_dir_all(&temp).unwrap();
+
+        let failure = unpack_download(&archive, Ok("download"), &color_scheme(&dest), "2.0", &temp)
+            .expect_err("a gzip of a one-line section header installed as the component file");
+
+        assert_eq!(failure.kind, FailureKind::Extract, "{}", failure.message);
+    }
+
+    /// `[General]\n` through `lz4`'s frame format, whose magic the
+    /// archive-signature table does not know: `bsdtar` applies the filter, reads
+    /// the line as an mtree specification and refuses it naming the lz4 filter.
+    const LZ4_OF_A_SECTION_HEADER: &[u8] = &[
+        0x04, 0x22, 0x4d, 0x18, 0x64, 0x40, 0xa7, 0x0a, 0x00, 0x00, 0x80, 0x5b, 0x47, 0x65, 0x6e,
+        0x65, 0x72, 0x61, 0x6c, 0x5d, 0x0a, 0x00, 0x00, 0x00, 0x00, 0xd0, 0x77, 0x5e, 0xe9,
+    ];
+
+    /// `[General]\n` in the `.lzma` format, which the archive-signature table
+    /// does not know: `bsdtar` applies the filter, reads the line as an mtree
+    /// specification and refuses it naming the lzma filter.
+    const LZMA_OF_A_SECTION_HEADER: &[u8] = &[
+        0x5d, 0x00, 0x00, 0x80, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x2d,
+        0x91, 0xc9, 0x0c, 0xf4, 0xb0, 0x79, 0x28, 0xaf, 0x2f, 0x33, 0x82, 0xf3, 0x1d, 0x7f, 0xff,
+        0xcd, 0x8a, 0x00, 0x00,
+    ];
+
+    /// A uuencoded `[General]\n`, which the archive-signature table does not
+    /// know: `bsdtar` applies the filter, reads the line as an mtree
+    /// specification and refuses it naming the uu filter.
+    const UU_OF_A_SECTION_HEADER: &[u8] = b"begin 644 gen\n*6T=E;F5R86Q=\"@  \n`\nend\n";
+
+    /// A realistic color scheme (a section header, then a key) through `lz4`:
+    /// `bsdtar` applies the filter but libarchive bids no format on the
+    /// decompressed text, so the stream keeps the raw route.
+    const LZ4_OF_A_SCHEME: &[u8] = &[
+        0x04, 0x22, 0x4d, 0x18, 0x64, 0x40, 0xa7, 0x14, 0x00, 0x00, 0x80, 0x5b, 0x47, 0x65, 0x6e,
+        0x65, 0x72, 0x61, 0x6c, 0x5d, 0x0a, 0x4e, 0x61, 0x6d, 0x65, 0x3d, 0x46, 0x61, 0x6b, 0x65,
+        0x0a, 0x00, 0x00, 0x00, 0x00, 0x23, 0xae, 0x45, 0x1b,
+    ];
+
+    /// One header block of a tar whose magic fields stay empty (a v7 header),
+    /// its checksum computed over the block with the checksum field blanked.
+    fn v7_header(name: &str, mode: u32, size: u64, kind: u8) -> [u8; 512] {
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..107].copy_from_slice(format!("{mode:07o}").as_bytes());
+        header[124..135].copy_from_slice(format!("{size:011o}").as_bytes());
+        header[136..147].copy_from_slice(b"00000000000");
+        header[148..156].fill(b' ');
+        header[156] = kind;
+        let sum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
+        header[148..154].copy_from_slice(format!("{sum:06o}").as_bytes());
+        header[154] = 0;
+        header[155] = b' ';
+        header
+    }
+
+    fn push_padded(tar: &mut Vec<u8>, body: &[u8]) {
+        tar.extend_from_slice(body);
+        tar.resize(tar.len().div_ceil(512) * 512, 0);
+    }
+
+    /// A v7-shaped tar (its headers carry no `ustar` mark, only their checksums)
+    /// holding one pax header that declares a GNU sparse 1.0 map and a 300-digit
+    /// map line: the tar reader's sparse-map reader refuses that line with the
+    /// `Line too long` the mtree reader prints too. `first` names a member ahead
+    /// of the pax header, when the caller wants one.
+    fn v7_sparse_tar(dir: &Path, first: Option<&str>) -> PathBuf {
+        const PAX: &[u8] = b"22 GNU.sparse.major=1\n22 GNU.sparse.minor=0\n\
+            28 GNU.sparse.name=a.colors\n26 GNU.sparse.realsize=10\n";
+        let mut body = vec![b'1'; 300];
+        body.push(b'\n');
+
+        let mut tar = Vec::new();
+        if let Some(name) = first {
+            tar.extend_from_slice(&v7_header(name, 0o644, 0, b'0'));
+        }
+        tar.extend_from_slice(&v7_header("././@PaxHeader", 0, PAX.len() as u64, b'x'));
+        push_padded(&mut tar, PAX);
+        tar.extend_from_slice(&v7_header("a.colors", 0o644, body.len() as u64, b'0'));
+        push_padded(&mut tar, &body);
+        tar.extend_from_slice(&[0u8; 1024]);
+        let archive = dir.join("v7sparse.tar");
+        std::fs::write(&archive, &tar).unwrap();
+        archive
+    }
+
+    /// A member name holding `bsdtar`'s closing line cannot forge it: `bsdtar`
+    /// escapes the name's newline onto the member's own line, the real closing
+    /// line is the listing's last, and the tar reader's refusal stays extract.
+    #[test]
+    fn a_member_naming_the_closing_line_is_no_mtree_refusal() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = v7_sparse_tar(
+            root.path(),
+            Some("x\nArchive Format: mtree,  Compression: none"),
+        );
+        let dest = root.path().join("installed/FakeScheme.colors");
+        let temp = root.path().join("work");
+        std::fs::create_dir_all(&temp).unwrap();
+
+        let failure = unpack_download(&archive, Ok("download"), &color_scheme(&dest), "2.0", &temp)
+            .expect_err("a member naming the closing line installed as the component");
+
+        assert_eq!(failure.kind, FailureKind::Extract, "{}", failure.message);
+        assert_eq!(
+            failure.message,
+            "bsdtar: Line too long\nbsdtar: Error exit delayed from previous errors",
+            "the fixture is not the tar reader's refusal"
+        );
+    }
+
+    /// A refused tar whose answer is one of the mtree reader's messages fails
+    /// as an extract: the listing names the tar reader, so the raw route does
+    /// not take it.
+    #[test]
+    fn a_refused_tar_answering_like_the_mtree_reader_fails_the_extract() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = v7_sparse_tar(root.path(), None);
+        let dest = root.path().join("installed/FakeScheme.colors");
+        let temp = root.path().join("work");
+        std::fs::create_dir_all(&temp).unwrap();
+
+        let failure = unpack_download(&archive, Ok("download"), &color_scheme(&dest), "2.0", &temp)
+            .expect_err("a refused tar answering like the mtree reader installed as the component");
+
+        assert_eq!(failure.kind, FailureKind::Extract, "{}", failure.message);
+        assert_eq!(
+            failure.message,
+            "bsdtar: Line too long\nbsdtar: Error exit delayed from previous errors",
+            "the fixture is not the tar reader's refusal"
+        );
+    }
+
+    /// A compressed one-line section header carries a filter the
+    /// archive-signature table may not know, and `bsdtar` names that filter in
+    /// its listing, so the stream is an archive and fails the extract.
+    fn compressed_section_header_fails(filter: &str, stream: &[u8]) {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join(format!("section-header.{filter}"));
+        std::fs::write(&archive, stream).unwrap();
+        let dest = root.path().join("installed/FakeScheme.colors");
+        let temp = root.path().join("work");
+        std::fs::create_dir_all(&temp).unwrap();
+
+        let failure = unpack_download(&archive, Ok("download"), &color_scheme(&dest), "2.0", &temp)
+            .expect_err("a compressed one-line section header installed as the component");
+
+        assert_eq!(
+            failure.kind,
+            FailureKind::Extract,
+            "{filter}: {}",
+            failure.message
+        );
+        assert_eq!(
+            failure.message,
+            "bsdtar: Missing type keyword in mtree specification\n\
+             bsdtar: Error exit delayed from previous errors",
+            "{filter}: the filter did not decode a one-line section header"
+        );
+    }
+
+    #[test]
+    fn an_lz4_one_line_section_header_fails_the_extract() {
+        compressed_section_header_fails("lz4", LZ4_OF_A_SECTION_HEADER);
+    }
+
+    #[test]
+    fn an_lzma_one_line_section_header_fails_the_extract() {
+        compressed_section_header_fails("lzma", LZMA_OF_A_SECTION_HEADER);
+    }
+
+    #[test]
+    fn a_uuencoded_one_line_section_header_fails_the_extract() {
+        compressed_section_header_fails("uu", UU_OF_A_SECTION_HEADER);
+    }
+
+    /// A compressed text libarchive bids no format on keeps the raw route: the
+    /// stream carries no signature the archive-signature table knows, so the
+    /// compressed bytes install as the component file.
+    #[test]
+    fn a_compressed_text_naming_no_format_keeps_the_raw_route() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("scheme.lz4");
+        std::fs::write(&archive, LZ4_OF_A_SCHEME).unwrap();
+        let dest = root.path().join("installed/FakeScheme.colors");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let temp = root.path().join("work");
+        std::fs::create_dir_all(&temp).unwrap();
+
+        install_raw_download(&archive, &color_scheme(&dest), &temp);
+
+        assert_eq!(std::fs::read(&dest).unwrap(), LZ4_OF_A_SCHEME);
+    }
+
     #[test]
     fn an_empty_download_fails_the_wallpaper() {
         let root = tempfile::tempdir().unwrap();
@@ -1409,6 +1636,44 @@ exit 0
             assert_eq!(
                 failure.message, "bsdtar: Error opening archive: Unrecognized archive format",
                 "{component_type:?}"
+            );
+        }
+    }
+
+    /// The mtree reader's refusal makes a download the component file only for
+    /// a single-file type: every other type fails the extract.
+    #[test]
+    fn an_mtree_text_fails_the_extract_for_every_other_type() {
+        for &component_type in ComponentType::all() {
+            if matches!(
+                component_type,
+                ComponentType::ColorScheme | ComponentType::Wallpaper
+            ) {
+                continue;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let download = root.path().join("download");
+            std::fs::write(&download, "[General]\n").unwrap();
+            let temp = root.path().join("work");
+            std::fs::create_dir_all(&temp).unwrap();
+            let component = InstalledComponent {
+                name: "Fake".to_string(),
+                directory_name: "Fake".to_string(),
+                version: "1.0".to_string(),
+                component_type,
+                path: root.path().join("installed/Fake"),
+                is_system: false,
+                release_date: String::new(),
+            };
+
+            let failure = unpack_download(&download, Ok("download"), &component, "2.0", &temp)
+                .expect_err("an mtree text was taken as the component itself");
+
+            assert_eq!(
+                failure.kind,
+                FailureKind::Extract,
+                "{component_type:?}: {}",
+                failure.message
             );
         }
     }

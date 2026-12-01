@@ -54,6 +54,9 @@ const PNG_WITHOUT_SIZE: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR";
 /// An SVG shorter than the 12-byte header the size reader fills first: no
 /// raster signature either, so only an SVG's name can say what it is.
 const TINY_SVG: &[u8] = b"<svg></svg>";
+/// The same one-line SVG with a trailing newline: `bsdtar` reads the line as an
+/// mtree specification and refuses it, so the raw route has to take it.
+const TINY_SVG_WITH_NEWLINE: &[u8] = b"<svg></svg>\n";
 /// A WebP cut one byte short of its `WEBP` tag's end: under 12 bytes, so no
 /// reader matches its format.
 const CUT_WEBP: &[u8] = b"RIFF\x00\x00\x00\x00WEB";
@@ -835,6 +838,24 @@ fn an_svg_lands_under_its_download_file_name() {
     assert_rebuilt_package(&sandbox, "contents/images/forest.svg", SVG);
 }
 
+/// The same one-line SVG with a trailing newline, served under a usable name:
+/// `bsdtar` reads its line as an mtree specification, and with no archive
+/// signature the download is the image, landing under that name.
+#[test]
+fn a_one_line_svg_with_a_newline_lands_under_its_download_file_name() {
+    if let Some(child) = common::child() {
+        updates_in_place(child, WALLPAPER_DIR);
+        return;
+    }
+    let sandbox = Sandbox::new();
+    install_package(&sandbox);
+    sandbox.run_child(
+        "a_one_line_svg_with_a_newline_lands_under_its_download_file_name",
+        &start_store("tiny.svg", TINY_SVG_WITH_NEWLINE.to_vec()),
+    );
+    assert_rebuilt_package(&sandbox, "contents/images/tiny.svg", TINY_SVG_WITH_NEWLINE);
+}
+
 /// The SVG test is case-insensitive: an uppercase extension still lands under
 /// its own name instead of being read for a pixel size.
 #[test]
@@ -1286,6 +1307,26 @@ fn a_nameless_svg_for_a_package_names_no_file() {
         return;
     }
     fails_untouched("a_nameless_svg_for_a_package_names_no_file", "", SVG);
+}
+
+/// A one-line SVG whose line ends in a newline is a text `bsdtar` reads as an
+/// mtree specification and refuses: with no archive signature it is the image
+/// itself, and a link that names no file still names no file.
+#[test]
+fn a_one_line_svg_under_a_nameless_link_names_no_file() {
+    if let Some(child) = common::child() {
+        fails_with(
+            child,
+            FailureKind::Install,
+            "downloaded image has no file name to put in the wallpaper folder (\"\")",
+        );
+        return;
+    }
+    fails_untouched(
+        "a_one_line_svg_under_a_nameless_link_names_no_file",
+        "",
+        TINY_SVG_WITH_NEWLINE,
+    );
 }
 
 /// An SVG served under a name whose escapes do not decode to UTF-8 names no
