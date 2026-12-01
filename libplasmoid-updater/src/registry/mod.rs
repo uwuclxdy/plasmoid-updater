@@ -198,6 +198,15 @@ pub(crate) fn registered_paths(system: bool) -> Registered {
     )
 }
 
+/// Why a run cannot search `dir`, when it cannot: a run opens the registries
+/// it knows by name, so a directory without the search bit hides every
+/// registry in it, whoever can list it.
+fn unsearchable(dir: &Path) -> Option<std::io::Error> {
+    fs::symlink_metadata(dir.join("."))
+        .err()
+        .filter(|error| crate::paths::absence(error).is_none())
+}
+
 /// [`registered_paths`] for a user run: the registries under `knewstuff`, which
 /// itself may not be searchable. The registries are opened by name, so what
 /// decides is whether the directory lets a run reach a file in it, not whether
@@ -207,10 +216,7 @@ pub(crate) fn registered_paths(system: bool) -> Registered {
 fn user_registered(knewstuff: &Path, files: &[&str], roots: &[PathBuf]) -> Registered {
     let registries: Vec<PathBuf> = files.iter().map(|file| knewstuff.join(file)).collect();
     let mut registered = registered_in(&registries, roots);
-    let unsearchable = fs::symlink_metadata(knewstuff.join("."))
-        .err()
-        .filter(|error| crate::paths::absence(error).is_none());
-    if let Some(error) = unsearchable
+    if let Some(error) = unsearchable(knewstuff)
         && !registered.unread.is_empty()
     {
         registered.unread = vec![UnreadRegistry::Directory {
@@ -237,7 +243,7 @@ fn unread_root_reason(component: &Path, error: &std::io::Error) -> String {
 /// absent root is no source, and a root whose trust cannot be decided is an
 /// unread source, since a registry under it may name a component a record sits
 /// beside.
-fn system_registered(
+pub(crate) fn system_registered(
     candidates: &[PathBuf],
     files: &[&str],
     trust: fn(&Path) -> Trust,
@@ -268,7 +274,9 @@ fn system_registered(
 /// beside a component a registry the run could not look at names, so such a
 /// registry is reported as unread. A refused candidate is neither: the run
 /// never reads an untrusted registry's components. An unreadable directory
-/// hides every registry in it, so it draws one entry, not one per type.
+/// hides every registry in it, so it draws one entry, not one per type, and so
+/// does a trusted one the run cannot search: no registry in it is offered to
+/// the trust check either.
 #[expect(
     clippy::unnecessary_debug_formatting,
     reason = "the failing component is quoted as data, as the trust warning prints it"
@@ -292,6 +300,15 @@ fn system_registries(
                 continue;
             }
             Trust::Trusted => {}
+        }
+        if let Some(error) = unsearchable(&dir)
+            && !files.is_empty()
+        {
+            unread.push(UnreadRegistry::Directory {
+                dir,
+                why: error.to_string(),
+            });
+            continue;
         }
         for file in files {
             let registry = dir.join(file);
@@ -422,9 +439,11 @@ fn scan_system_components_trusting(
 }
 
 /// Returns each trusted root's registry file for `registry_file`, in root
-/// order, keeping only the ones whose `knewstuff3` directory and file are
-/// trusted too. A path that fails the check is named in a warning by `trusted`
-/// the first time it is refused.
+/// order, keeping only the ones whose `knewstuff3` directory is trusted and
+/// searchable and whose file is trusted too. A path that fails the check is
+/// named in a warning by `trusted` the first time it is refused; a directory
+/// this run cannot search is skipped before its files are probed, so nothing
+/// in it draws a per-file warning.
 fn trusted_registries(
     roots: &[PathBuf],
     registry_file: &str,
@@ -435,7 +454,8 @@ fn trusted_registries(
         .filter_map(|root| {
             let dir = root.join("knewstuff3");
             let registry = dir.join(registry_file);
-            (trusted(&dir) && trusted(&registry)).then_some(registry)
+            (trusted(&dir) && unsearchable(&dir).is_none() && trusted(&registry))
+                .then_some(registry)
         })
         .collect()
 }
@@ -1386,6 +1406,51 @@ mod tests {
         assert!(
             registries.is_empty() && unread.is_empty(),
             "{registries:?} {unread:?}"
+        );
+    }
+
+    /// A trusted system `knewstuff3` the run cannot search hides every
+    /// registry in it from discovery too: no registry file under it is
+    /// offered to the trust check, so no per-file line names one.
+    #[test]
+    fn an_unsearchable_system_directory_offers_no_registry_file() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        if privilege::is_root() {
+            eprintln!("skipped: root searches a mode-0644 directory");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knewstuff = root.join("knewstuff3");
+        fs::create_dir_all(&knewstuff).unwrap();
+        fs::write(knewstuff.join("comic.knsregistry"), "not a registry\n").unwrap();
+        fs::set_permissions(&knewstuff, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let registries = trusted_registries(&[root.to_path_buf()], "comic.knsregistry", |path| {
+            if path.extension() == Some(std::ffi::OsStr::new("knsregistry")) {
+                ASKED.fetch_add(1, Ordering::Relaxed);
+            }
+            true
+        });
+        let (no_files, no_unread) =
+            system_registries(&[root.to_path_buf()], &[], |_| Trust::Trusted);
+        fs::set_permissions(&knewstuff, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            registries,
+            Vec::<PathBuf>::new(),
+            "an unsearchable directory offered a registry file"
+        );
+        assert_eq!(
+            ASKED.load(Ordering::Relaxed),
+            0,
+            "the trust check was asked about a registry file"
+        );
+        assert!(
+            no_files.is_empty() && no_unread.is_empty(),
+            "a directory with no registry to hide drew a line: {no_files:?} {no_unread:?}"
         );
     }
 

@@ -1214,6 +1214,124 @@ mod tests {
         assert!(lines.iter().any(|line| line == expected), "{lines:?}");
     }
 
+    /// A trusted system `knewstuff3` the run cannot search hides every
+    /// registry in it: the record scan names the directory once, as the user
+    /// side does, and asks the trust check about no registry file under it.
+    #[test]
+    fn a_system_unsearchable_directory_is_one_record_line() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        if privilege::is_root() {
+            eprintln!("skipped: root searches a mode-0644 directory");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knewstuff = root.join("knewstuff3");
+        std::fs::create_dir_all(&knewstuff).unwrap();
+        std::fs::write(knewstuff.join("comic.knsregistry"), "not a registry\n").unwrap();
+        std::fs::set_permissions(&knewstuff, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let registered = crate::registry::system_registered(
+            &[root.to_path_buf()],
+            &["comic.knsregistry"],
+            |path| {
+                if path.extension() == Some(std::ffi::OsStr::new("knsregistry")) {
+                    ASKED.fetch_add(1, Ordering::Relaxed);
+                    crate::paths::Trust::Unreadable {
+                        component: path.to_path_buf(),
+                        error: std::io::Error::from_raw_os_error(nix::libc::EACCES),
+                    }
+                } else {
+                    crate::paths::Trust::Trusted
+                }
+            },
+        );
+        std::fs::set_permissions(&knewstuff, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sites = RecordSites {
+            unread_registries: registered.unread,
+            ..sites(root, true)
+        };
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            assert!(
+                sites.records().partial,
+                "an unsearchable directory left the walk complete"
+            );
+        });
+        let named = naming(&lines, root.to_str().unwrap());
+        let expected = format!(
+            "record: cannot read the KNewStuff registries in {knewstuff:?} (Permission denied (os error 13)); install records beside the components they list may be skipped, so this run deletes no old backup"
+        );
+        assert_eq!(
+            named,
+            [&expected],
+            "the run named a registry file under an unsearchable directory"
+        );
+        assert_eq!(
+            ASKED.load(Ordering::Relaxed),
+            0,
+            "the record scan asked the trust check about a registry file"
+        );
+    }
+
+    /// A trusted system `knewstuff3` the run can search keeps each registry's
+    /// own line: the one the trust check cannot look at is named alone, and
+    /// the directory draws none.
+    #[test]
+    fn a_system_searchable_directory_keeps_the_per_file_line() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if privilege::is_root() {
+            eprintln!("skipped: root searches a mode-0311 directory");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knewstuff = root.join("knewstuff3");
+        std::fs::create_dir_all(&knewstuff).unwrap();
+        std::fs::write(
+            knewstuff.join("colorschemes.knsregistry"),
+            "<hotnewstuffregistry></hotnewstuffregistry>",
+        )
+        .unwrap();
+        std::fs::set_permissions(&knewstuff, std::fs::Permissions::from_mode(0o311)).unwrap();
+
+        let registered = crate::registry::system_registered(
+            &[root.to_path_buf()],
+            &["colorschemes.knsregistry", "comic.knsregistry"],
+            |path| {
+                if path.ends_with("comic.knsregistry") {
+                    crate::paths::Trust::Unreadable {
+                        component: path.to_path_buf(),
+                        error: std::io::Error::from_raw_os_error(nix::libc::EACCES),
+                    }
+                } else {
+                    crate::paths::Trust::Trusted
+                }
+            },
+        );
+        std::fs::set_permissions(&knewstuff, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sites = RecordSites {
+            unread_registries: registered.unread,
+            ..sites(root, true)
+        };
+        let lines = crate::testutil::logs::captured_logs_while(|| drop(sites.records()));
+        let named = naming(&lines, root.to_str().unwrap());
+        let comic = knewstuff.join("comic.knsregistry");
+        let expected = format!(
+            "record: cannot read a KNewStuff registry ({comic:?}: Permission denied (os error 13)); install records beside the components it lists may be skipped, so this run deletes no old backup"
+        );
+        assert_eq!(
+            named,
+            [&expected],
+            "a searchable directory drew a line besides the registry's"
+        );
+    }
+
     /// A site the run cannot list may hold records, but the repair cannot list
     /// it either, so nothing there is a write the repair would make: the walk
     /// is partial, and the probe still finds no repair work.
