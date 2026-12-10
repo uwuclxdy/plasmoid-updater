@@ -253,7 +253,12 @@ pub(crate) fn sudo_command(program: &str) -> Command {
 /// Copies a file, using sudo if the destination requires it.
 pub(crate) fn copy_file(src: &Path, dest: &Path) -> Result<(), ComponentFailure> {
     if needs_sudo(dest) {
-        run_sudo(&["cp", "-f", &src.to_string_lossy(), &dest.to_string_lossy()])
+        run_sudo_os(&[
+            OsStr::new("cp"),
+            OsStr::new("-f"),
+            src.as_os_str(),
+            dest.as_os_str(),
+        ])
     } else {
         std::fs::copy(src, dest)
             .map_err(|e| ComponentFailure::io(FailureKind::Install, dest, e))?;
@@ -267,11 +272,11 @@ pub(crate) fn copy_file(src: &Path, dest: &Path) -> Result<(), ComponentFailure>
 /// destination already exists.
 pub(crate) fn copy_dir(src: &Path, dest: &Path) -> Result<(), ComponentFailure> {
     if needs_sudo(dest) {
-        run_sudo(&[
-            "cp",
-            "-rfT",
-            &src.to_string_lossy(),
-            &dest.to_string_lossy(),
+        run_sudo_os(&[
+            OsStr::new("cp"),
+            OsStr::new("-rfT"),
+            src.as_os_str(),
+            dest.as_os_str(),
         ])
     } else {
         super::backup::copy_dir_recursive(src, dest)

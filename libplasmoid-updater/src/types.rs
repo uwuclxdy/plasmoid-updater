@@ -1059,6 +1059,9 @@ impl UpdateCheckResult {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt as _;
+
     use super::*;
 
     #[test]
@@ -1179,6 +1182,150 @@ mod tests {
         );
     }
 
+    /// A path that is valid Unicode keeps the JSON string it prints today, for
+    /// both public types that carry one.
+    #[test]
+    fn a_utf8_path_stays_a_json_string() {
+        let component = InstalledComponent::new(
+            "Fake Scheme",
+            "FakeScheme.colors",
+            ComponentType::ColorScheme,
+            "/tmp/FakeScheme.colors",
+        );
+        let document = serde_json::to_value(&component).unwrap();
+        assert_eq!(
+            document["path"],
+            serde_json::json!("/tmp/FakeScheme.colors")
+        );
+        let read: InstalledComponent = serde_json::from_value(document).unwrap();
+        assert_eq!(read.path, PathBuf::from("/tmp/FakeScheme.colors"));
+        assert_eq!(
+            serde_json::to_string(&component).unwrap(),
+            r#"{"name":"Fake Scheme","directory_name":"FakeScheme.colors","version":"0.0.0","component_type":"color_scheme","path":"/tmp/FakeScheme.colors","is_system":false,"release_date":""}"#
+        );
+
+        let diagnostic = Diagnostic::new(
+            "Fake Scheme".to_string(),
+            PathBuf::from("/tmp/FakeScheme.colors"),
+            "failed to fetch store entry".to_string(),
+        );
+        let document = serde_json::to_value(&diagnostic).unwrap();
+        assert_eq!(
+            document["path"],
+            serde_json::json!("/tmp/FakeScheme.colors")
+        );
+        let read: Diagnostic = serde_json::from_value(document).unwrap();
+        assert_eq!(read.path, PathBuf::from("/tmp/FakeScheme.colors"));
+        assert_eq!(
+            serde_json::to_string(&diagnostic).unwrap(),
+            r#"{"name":"Fake Scheme","path":"/tmp/FakeScheme.colors","reason":"failed to fetch store entry"}"#
+        );
+    }
+
+    /// A path that is not valid Unicode has no JSON string that reads back as
+    /// it: it prints as its bytes, and those bytes read back to the same path.
+    #[test]
+    fn a_non_utf8_path_serializes_to_its_bytes_and_reads_back() {
+        let path = PathBuf::from(OsString::from_vec(b"/tmp/Fake\xff.colors".to_vec()));
+
+        let component = InstalledComponent::new(
+            "Fake Scheme",
+            "FakeScheme.colors",
+            ComponentType::ColorScheme,
+            path.clone(),
+        );
+        let document = serde_json::to_value(&component).unwrap();
+        assert_eq!(
+            document["path"],
+            serde_json::json!([
+                47, 116, 109, 112, 47, 70, 97, 107, 101, 255, 46, 99, 111, 108, 111, 114, 115
+            ])
+        );
+        let read: InstalledComponent = serde_json::from_value(document).unwrap();
+        assert_eq!(
+            read.path, path,
+            "the component path reads back byte for byte"
+        );
+        assert_eq!(
+            serde_json::to_string(&component).unwrap(),
+            r#"{"name":"Fake Scheme","directory_name":"FakeScheme.colors","version":"0.0.0","component_type":"color_scheme","path":[47,116,109,112,47,70,97,107,101,255,46,99,111,108,111,114,115],"is_system":false,"release_date":""}"#
+        );
+
+        let diagnostic = Diagnostic::new(
+            "Fake Scheme".to_string(),
+            path.clone(),
+            "failed to fetch store entry".to_string(),
+        );
+        let document = serde_json::to_value(&diagnostic).unwrap();
+        assert_eq!(
+            document["path"],
+            serde_json::json!([
+                47, 116, 109, 112, 47, 70, 97, 107, 101, 255, 46, 99, 111, 108, 111, 114, 115
+            ])
+        );
+        let read: Diagnostic = serde_json::from_value(document).unwrap();
+        assert_eq!(
+            read.path, path,
+            "the diagnostic path reads back byte for byte"
+        );
+        assert_eq!(
+            serde_json::to_string(&diagnostic).unwrap(),
+            r#"{"name":"Fake Scheme","path":[47,116,109,112,47,70,97,107,101,255,46,99,111,108,111,114,115],"reason":"failed to fetch store entry"}"#
+        );
+    }
+
+    /// The byte form accepts only bytes: a number past 255 is refused.
+    #[test]
+    fn a_path_array_with_a_number_over_255_is_refused() {
+        let mut document = serde_json::to_value(InstalledComponent::new(
+            "Fake Scheme",
+            "FakeScheme.colors",
+            ComponentType::ColorScheme,
+            "/tmp/FakeScheme.colors",
+        ))
+        .unwrap();
+        document["path"] = serde_json::json!([47, 256]);
+
+        let refused = serde_json::from_value::<InstalledComponent>(document).unwrap_err();
+
+        assert!(refused.is_data(), "expected a data error, got {refused}");
+    }
+
+    /// The byte form accepts only numbers: any other value is refused.
+    #[test]
+    fn a_path_array_with_a_non_number_is_refused() {
+        let mut document = serde_json::to_value(InstalledComponent::new(
+            "Fake Scheme",
+            "FakeScheme.colors",
+            ComponentType::ColorScheme,
+            "/tmp/FakeScheme.colors",
+        ))
+        .unwrap();
+        document["path"] = serde_json::json!([47, "/tmp/FakeScheme.colors"]);
+
+        let refused = serde_json::from_value::<InstalledComponent>(document).unwrap_err();
+
+        assert!(refused.is_data(), "expected a data error, got {refused}");
+    }
+
+    /// An empty array names a path no writer produces: it is refused rather
+    /// than read into an empty path.
+    #[test]
+    fn an_empty_path_array_is_refused() {
+        let mut document = serde_json::to_value(InstalledComponent::new(
+            "Fake Scheme",
+            "FakeScheme.colors",
+            ComponentType::ColorScheme,
+            "/tmp/FakeScheme.colors",
+        ))
+        .unwrap();
+        document["path"] = serde_json::json!([]);
+
+        let refused = serde_json::from_value::<InstalledComponent>(document).unwrap_err();
+
+        assert!(refused.is_data(), "expected a data error, got {refused}");
+    }
+
     const CURSOR_PATH_CHILD: &str = "PLASMOID_UPDATER_CURSOR_PATH_TEST_CHILD";
     const CURSOR_PATH_MARKER: &str = "PLASMOID_UPDATER_CURSOR_PATH_TEST_MARKER";
 
@@ -1239,22 +1386,72 @@ mod tests {
 }
 
 mod pathbuf_serde {
+    use std::ffi::OsString;
+    use std::fmt;
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
     use std::path::{Path, PathBuf};
 
-    use serde::{self, Deserialize, Deserializer, Serializer};
+    use serde::{
+        Deserializer, Serializer,
+        de::{self, SeqAccess, Visitor},
+    };
 
     pub fn serialize<S>(path: &Path, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        serializer.serialize_str(&path.to_string_lossy())
+        match path.as_os_str().to_str() {
+            Some(text) => serializer.serialize_str(text),
+            None => serializer.serialize_bytes(path.as_os_str().as_bytes()),
+        }
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<PathBuf, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let s = String::deserialize(deserializer)?;
-        Ok(PathBuf::from(s))
+        deserializer.deserialize_any(PathVisitor)
+    }
+
+    /// Reads either shape [`serialize`] writes: the string of a path that is
+    /// valid Unicode, or the bytes of one that is not.
+    struct PathVisitor;
+
+    impl<'de> Visitor<'de> for PathVisitor {
+        type Value = PathBuf;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a path string or an array of path bytes")
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(PathBuf::from(v))
+        }
+
+        fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(PathBuf::from(OsString::from_vec(v.to_vec())))
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut bytes = Vec::new();
+            while let Some(byte) = seq.next_element::<u8>()? {
+                bytes.push(byte);
+            }
+            if bytes.is_empty() {
+                return Err(de::Error::custom(
+                    "a path byte array takes at least one byte",
+                ));
+            }
+            Ok(PathBuf::from(OsString::from_vec(bytes)))
+        }
     }
 }

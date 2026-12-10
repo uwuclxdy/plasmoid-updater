@@ -2726,6 +2726,55 @@ printf '\n' >> "$PU_TEST_SWAP_LOG"
 exit 0
 "#;
 
+    const PRIVILEGED_COPY_CHILD: &str =
+        "installer::install::tests::a_privileged_copy_takes_a_source_that_is_not_valid_unicode";
+
+    #[test]
+    fn a_privileged_copy_takes_a_source_that_is_not_valid_unicode() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        if privilege::is_root() {
+            return; // root copies without the elevation command
+        }
+        if let Some(done) = std::env::var_os("PU_TEST_CHILD_DONE") {
+            assert_eq!(
+                resolved("sudo"),
+                std::env::var("PU_TEST_FAKE_SUDO").unwrap(),
+                "a real sudo would run against a system path"
+            );
+            let temp = super::super::download::create_temp_dir().unwrap();
+            let file = temp.path().join("FakeScheme.colors");
+            std::fs::write(&file, b"new").unwrap();
+            let dest = Path::new("/usr/share/pu-test-never-written");
+            privilege::copy_file(&file, dest).unwrap();
+            privilege::copy_dir(temp.path(), dest).unwrap();
+            std::fs::write(done, b"ok").unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake_sudo = bin.join("sudo");
+        // Runs nothing: answers whether the source it was handed exists.
+        write_script(&fake_sudo, "#!/bin/sh\n[ \"$2\" = cp ] && [ -e \"$4\" ]\n");
+        let tmpdir = dir.path().join(OsString::from_vec(b"tmp-\xff".to_vec()));
+        std::fs::create_dir_all(&tmpdir).unwrap();
+        let done = dir.path().join("child-done");
+        let output = child_command(
+            PRIVILEGED_COPY_CHILD,
+            &bin,
+            &[
+                ("PU_TEST_CHILD_DONE", done.to_str().unwrap()),
+                ("PU_TEST_FAKE_SUDO", fake_sudo.to_str().unwrap()),
+            ],
+        )
+        .env("TMPDIR", &tmpdir)
+        .output()
+        .unwrap();
+        assert_child_done(&output, &done);
+    }
+
     const SYSTEM_SWAP_CHILD: &str =
         "installer::install::tests::a_system_path_swap_uses_sudo_exchange";
 

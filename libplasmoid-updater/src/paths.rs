@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::collections::HashSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -283,25 +283,23 @@ pub(crate) fn user_home() -> &'static Path {
 }
 
 fn resolve_user_home() -> PathBuf {
-    if let Ok(sudo_home) = std::env::var("SUDO_USER_HOME") {
-        return PathBuf::from(sudo_home);
-    }
-
-    if let Ok(sudo_user) = std::env::var("SUDO_USER") {
-        if let Ok(output) = std::process::Command::new("getent")
-            .args(["passwd", &sudo_user])
-            .output()
-            && let Ok(line) = String::from_utf8(output.stdout)
-            && let Some(home) = line.split(':').nth(5)
-        {
-            return PathBuf::from(home);
+    if let Some(sudo_user) = std::env::var_os("SUDO_USER") {
+        if let Some(sudo_home) = std::env::var_os("SUDO_HOME") {
+            let sudo_home = PathBuf::from(sudo_home);
+            if sudo_home.is_absolute() {
+                return sudo_home;
+            }
         }
-        return PathBuf::from(format!("/home/{}", sudo_user));
+        if let Some(home) = getent_home(&sudo_user) {
+            return home;
+        }
+        let mut home = OsString::from("/home/");
+        home.push(&sudo_user);
+        return PathBuf::from(home);
     }
 
-    std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
+    std::env::var_os("HOME").map_or_else(
+        || {
             dirs::home_dir().unwrap_or_else(|| {
                 log::warn!(
                     target: "paths",
@@ -311,7 +309,21 @@ fn resolve_user_home() -> PathBuf {
                 );
                 fallback_home()
             })
-        })
+        },
+        PathBuf::from,
+    )
+}
+
+/// The home field of the `getent passwd` line for `user`, as the bytes the
+/// command printed: a home directory that is not valid Unicode survives
+/// verbatim. `None` when `getent` answers with nothing usable.
+fn getent_home(user: &OsStr) -> Option<PathBuf> {
+    let mut command = std::process::Command::new("getent");
+    command.arg("passwd").arg(user);
+    let output = command.output().ok()?;
+    let home = output.stdout.split(|byte| *byte == b':').nth(5)?;
+    let home = PathBuf::from(OsString::from_vec(home.to_vec()));
+    home.is_absolute().then_some(home)
 }
 
 /// The home directory used when neither `HOME` nor a passwd entry resolves.
@@ -325,7 +337,7 @@ pub(crate) fn fallback_home() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::ffi::OsStringExt as _;
+    use std::ffi::OsString;
 
     use super::*;
     use crate::testutil::logs::captured_logs_while;
@@ -375,6 +387,12 @@ mod tests {
 
     /// [`child_with_env`] for a value that is not valid Unicode.
     fn child_with_os_env(test: &str, env: &[(&str, &OsStr)]) {
+        child_with_os_env_case(test, None, env);
+    }
+
+    /// [`child_with_os_env`] for a test that runs several cases: `case` names
+    /// the one this child must judge.
+    fn child_with_os_env_case(test: &str, case: Option<&str>, env: &[(&str, &OsStr)]) {
         let dir = tempfile::tempdir().unwrap();
         let done = dir.path().join("done");
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
@@ -382,16 +400,24 @@ mod tests {
             .args([test, "--exact", "--nocapture", "--test-threads=1"])
             .env_remove("SUDO_USER")
             .env_remove("SUDO_USER_HOME")
+            .env_remove("SUDO_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_DATA_DIRS")
             .env("HOME", dir.path())
             .env("PU_TEST_XDG_CHILD", "1")
             .env("PU_TEST_XDG_DONE", &done);
+        if let Some(case) = case {
+            command.env(HOME_CASE, case);
+        }
         for (name, value) in env {
             command.env(name, value);
         }
         let output = command.output().unwrap();
         assert!(
             output.status.success() && done.exists(),
-            "child run of {test} failed ({}; body completed: {})\n--- stdout\n{}\n--- stderr\n{}",
+            "child run of {test} failed ({}; case {case:?}; body completed: {})\n--- stdout\n{}\n--- stderr\n{}",
             output.status,
             done.exists(),
             String::from_utf8_lossy(&output.stdout),
@@ -560,6 +586,248 @@ mod tests {
         child_with_os_env(
             "paths::tests::a_non_unicode_data_dirs_keeps_its_directories",
             &[("XDG_DATA_DIRS", value.as_os_str())],
+        );
+    }
+
+    /// Writes an executable script at `path`: a fixture the child process runs.
+    fn write_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    const HOME_CASE: &str = "PU_TEST_HOME_CASE";
+    const HOME_TEST: &str = "paths::tests::user_home_follows_the_sudo_environment";
+
+    /// The home each case of [`user_home_follows_the_sudo_environment`] must
+    /// answer, hand-written: the test never reads the answer back from
+    /// [`user_home`] itself.
+    fn expected_home(case: &str) -> PathBuf {
+        let alice_getent = "/home/alice-getent";
+        let child_home = "/child/home";
+        match case {
+            "sudo-home-absolute" => PathBuf::from("/custom/home"),
+            "sudo-home-empty" | "sudo-home-relative" | "getent-home" | "sudo-user-home-ignored" => {
+                PathBuf::from(alice_getent)
+            }
+            "non-unicode-sudo-user" => PathBuf::from("/home/asked-for-the-raw-name"),
+            "sudo-home-non-unicode" => {
+                PathBuf::from(OsString::from_vec(b"/custom/h\xffome".to_vec()))
+            }
+            "getent-home-non-unicode" | "non-unicode-sudo-user-without-getent" => {
+                PathBuf::from(OsString::from_vec(b"/home/al\xffice".to_vec()))
+            }
+            "getent-absent" | "getent-no-entry" | "getent-malformed" | "getent-empty-home" => {
+                PathBuf::from("/home/alice")
+            }
+            "no-sudo-user" | "sudo-home-without-sudo-user" => PathBuf::from(child_home),
+            other => panic!("unknown case {other}"),
+        }
+    }
+
+    /// The home directory is the invoking user's under sudo: `SUDO_HOME` when
+    /// it holds an absolute path, else the `getent passwd` home for
+    /// `SUDO_USER`, else `/home/<user>`; `SUDO_USER_HOME` is read nowhere; and
+    /// without `SUDO_USER` the plain `HOME` order applies.
+    #[test]
+    fn user_home_follows_the_sudo_environment() {
+        if let Some(case) = std::env::var_os(HOME_CASE) {
+            let case = case.into_string().unwrap();
+            assert_eq!(user_home(), expected_home(&case), "case {case}");
+            child_done();
+            return;
+        }
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let getent = sandbox.path().join("getent");
+        let getent_bytes = sandbox.path().join("getent-bytes");
+        let getent_no_entry = sandbox.path().join("getent-no-entry");
+        let getent_malformed = sandbox.path().join("getent-malformed");
+        let getent_raw_name = sandbox.path().join("getent-raw-name");
+        let no_getent = sandbox.path().join("no-getent");
+        for dir in [
+            &getent,
+            &getent_bytes,
+            &getent_no_entry,
+            &getent_malformed,
+            &getent_raw_name,
+            &no_getent,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        write_script(
+            &getent.join("getent"),
+            "#!/bin/sh\nprintf 'alice:x:1000:1000::/home/alice-getent:/bin/sh\\n'\n",
+        );
+        write_script(
+            &getent_bytes.join("getent"),
+            "#!/bin/sh\nprintf 'alice:x:1000:1000::/home/al\\377ice:/bin/sh\\n'\n",
+        );
+        write_script(&getent_no_entry.join("getent"), "#!/bin/sh\nexit 2\n");
+        write_script(
+            &getent_malformed.join("getent"),
+            "#!/bin/sh\nprintf 'alice\\n'\n",
+        );
+        // Answers only for the exact bytes of the name it was asked about.
+        write_script(
+            &getent_raw_name.join("getent"),
+            "#!/bin/sh\n[ \"$1 $2\" = \"$(printf 'passwd al\\377ice')\" ] || exit 2\nprintf 'alice:x:1000:1000::/home/asked-for-the-raw-name:/bin/sh\\n'\n",
+        );
+
+        let home = OsStr::new("/child/home");
+        let alice = OsStr::new("alice");
+        let getent_path = getent.as_os_str();
+        let getent_bytes_path = getent_bytes.as_os_str();
+        let getent_no_entry_path = getent_no_entry.as_os_str();
+        let getent_malformed_path = getent_malformed.as_os_str();
+        let no_getent_path = no_getent.as_os_str();
+        let non_unicode_sudo_home = OsString::from_vec(b"/custom/h\xffome".to_vec());
+        let non_unicode_sudo_user = OsString::from_vec(b"al\xffice".to_vec());
+
+        let run = |case: &str, env: &[(&str, &OsStr)]| {
+            child_with_os_env_case(HOME_TEST, Some(case), env);
+        };
+        run(
+            "sudo-home-absolute",
+            &[
+                ("SUDO_USER", alice),
+                ("SUDO_HOME", OsStr::new("/custom/home")),
+                ("HOME", home),
+                ("PATH", getent_path),
+            ],
+        );
+        run(
+            "sudo-home-empty",
+            &[
+                ("SUDO_USER", alice),
+                ("SUDO_HOME", OsStr::new("")),
+                ("HOME", home),
+                ("PATH", getent_path),
+            ],
+        );
+        run(
+            "sudo-home-relative",
+            &[
+                ("SUDO_USER", alice),
+                ("SUDO_HOME", OsStr::new("relative/home")),
+                ("HOME", home),
+                ("PATH", getent_path),
+            ],
+        );
+        run(
+            "sudo-home-non-unicode",
+            &[
+                ("SUDO_USER", alice),
+                ("SUDO_HOME", non_unicode_sudo_home.as_os_str()),
+                ("HOME", home),
+                ("PATH", getent_path),
+            ],
+        );
+        run(
+            "getent-home",
+            &[("SUDO_USER", alice), ("HOME", home), ("PATH", getent_path)],
+        );
+        run(
+            "getent-home-non-unicode",
+            &[
+                ("SUDO_USER", alice),
+                ("HOME", home),
+                ("PATH", getent_bytes_path),
+            ],
+        );
+        run(
+            "getent-absent",
+            &[
+                ("SUDO_USER", alice),
+                ("HOME", home),
+                ("PATH", no_getent_path),
+            ],
+        );
+        run(
+            "getent-no-entry",
+            &[
+                ("SUDO_USER", alice),
+                ("HOME", home),
+                ("PATH", getent_no_entry_path),
+            ],
+        );
+        let getent_empty_home = sandbox.path().join("getent-empty-home");
+        std::fs::create_dir_all(&getent_empty_home).unwrap();
+        write_script(
+            &getent_empty_home.join("getent"),
+            "#!/bin/sh\nprintf 'alice:x:1000:1000:::/bin/sh\\n'\n",
+        );
+        run(
+            "getent-empty-home",
+            &[
+                ("SUDO_USER", alice),
+                ("HOME", home),
+                ("PATH", getent_empty_home.as_os_str()),
+            ],
+        );
+        run(
+            "getent-malformed",
+            &[
+                ("SUDO_USER", alice),
+                ("HOME", home),
+                ("PATH", getent_malformed_path),
+            ],
+        );
+        run(
+            "sudo-user-home-ignored",
+            &[
+                ("SUDO_USER", alice),
+                ("SUDO_USER_HOME", OsStr::new("/ignored")),
+                ("HOME", home),
+                ("PATH", getent_path),
+            ],
+        );
+        run(
+            "non-unicode-sudo-user",
+            &[
+                ("SUDO_USER", non_unicode_sudo_user.as_os_str()),
+                ("HOME", home),
+                ("PATH", getent_raw_name.as_os_str()),
+            ],
+        );
+        run(
+            "non-unicode-sudo-user-without-getent",
+            &[
+                ("SUDO_USER", non_unicode_sudo_user.as_os_str()),
+                ("HOME", home),
+                ("PATH", no_getent_path),
+            ],
+        );
+        run(
+            "sudo-home-without-sudo-user",
+            &[("SUDO_HOME", OsStr::new("/custom/home")), ("HOME", home)],
+        );
+        run("no-sudo-user", &[("HOME", home)]);
+    }
+
+    /// A HOME that is not valid Unicode names the home directory byte for
+    /// byte, so the data, config and cache homes sit under it.
+    #[test]
+    fn a_non_unicode_home_holds_the_data_config_and_cache_homes() {
+        if std::env::var_os("PU_TEST_XDG_CHILD").is_some() {
+            let home = child_home();
+            assert!(
+                home.to_str().is_none(),
+                "the child's HOME must not be valid Unicode"
+            );
+            assert_eq!(data_home(), home.join(".local/share"));
+            assert_eq!(config_home(), home.join(".config"));
+            assert_eq!(cache_home(), home.join(".cache"));
+            child_done();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join(OsString::from_vec(b"home-\xff".to_vec()));
+        std::fs::create_dir_all(&home).unwrap();
+        child_with_os_env(
+            "paths::tests::a_non_unicode_home_holds_the_data_config_and_cache_homes",
+            &[("HOME", home.as_os_str())],
         );
     }
 

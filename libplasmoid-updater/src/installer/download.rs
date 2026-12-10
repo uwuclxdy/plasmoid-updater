@@ -66,11 +66,12 @@ fn bsdtar_timeout() -> Duration {
     BSDTAR_TIMEOUT
 }
 
-/// The directory the run unpacks downloads into.
+/// The directory the run unpacks downloads into, read as bytes so a base that
+/// is not valid Unicode survives; an empty `TMPDIR` counts as unset.
 fn temp_base() -> PathBuf {
-    std::env::var("TMPDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+    std::env::var_os("TMPDIR")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
 }
 
 /// Creates a temporary directory that is automatically cleaned up on drop.
@@ -706,12 +707,7 @@ pub(crate) fn extract_archive(archive_path: &Path, dest: &Path) -> Result<(), Co
     fs::create_dir_all(dest).map_err(|e| ComponentFailure::io(FailureKind::Extract, dest, e))?;
 
     let mut command = Command::new("bsdtar");
-    command.args([
-        "-xf",
-        &archive_path.to_string_lossy(),
-        "-C",
-        &dest.to_string_lossy(),
-    ]);
+    command.arg("-xf").arg(archive_path).arg("-C").arg(dest);
     let output = run_with_timeout(&mut command, Route::Direct, timeout, "bsdtar")
         .map_err(extraction_failure)?;
 
@@ -730,6 +726,9 @@ pub(crate) fn extract_archive(archive_path: &Path, dest: &Path) -> Result<(), Co
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::OsStringExt as _;
+
     use super::super::install::tests::{
         child_command, process_running, run_child, stop_recorded, write_script,
     };
@@ -1202,6 +1201,96 @@ exec "$PU_TEST_REAL_BSDTAR" "$@"
         std::fs::write(path.join("test.txt"), b"data").unwrap();
         drop(temp);
         assert!(!path.exists());
+    }
+
+    const TEMP_BASE_CHILD: &str = "PU_TEST_TEMP_BASE_CHILD";
+    const TEMP_BASE_CASE: &str = "PU_TEST_TEMP_BASE_CASE";
+    const TEMP_BASE_MARKER: &str = "PU_TEST_TEMP_BASE_MARKER";
+
+    /// Runs one case of [`the_temp_base_follows_tmpdir`] in a child process:
+    /// setting `TMPDIR` in-process needs `unsafe`, which the workspace forbids.
+    fn temp_base_child(case: &str, env: &[(&str, &OsStr)]) {
+        let sandbox = tempfile::tempdir().unwrap();
+        let marker = sandbox.path().join("done");
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "installer::download::tests::the_temp_base_follows_tmpdir",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env(TEMP_BASE_CHILD, "1")
+            .env(TEMP_BASE_CASE, case)
+            .env(TEMP_BASE_MARKER, &marker);
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success() && marker.exists(),
+            "case {case} failed ({}; body completed: {})\n--- stdout\n{}\n--- stderr\n{}",
+            output.status,
+            marker.exists(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    /// A TMPDIR that is not valid Unicode names the download directory's base
+    /// byte for byte, and an empty TMPDIR counts as unset.
+    #[test]
+    fn the_temp_base_follows_tmpdir() {
+        if std::env::var_os(TEMP_BASE_CHILD).is_some() {
+            match std::env::var(TEMP_BASE_CASE).unwrap().as_str() {
+                "non-unicode" => {
+                    let expected = PathBuf::from(std::env::var_os("TMPDIR").unwrap());
+                    assert!(
+                        expected.to_str().is_none(),
+                        "the child's TMPDIR must not be valid Unicode"
+                    );
+                    assert_eq!(temp_base(), expected);
+                    let temp = create_temp_dir().unwrap();
+                    assert_eq!(temp.path().parent().unwrap(), expected.as_path());
+                }
+                "empty" | "unset" => assert_eq!(temp_base(), PathBuf::from("/tmp")),
+                other => panic!("unknown case {other}"),
+            }
+            std::fs::write(std::env::var_os(TEMP_BASE_MARKER).unwrap(), b"ok").unwrap();
+            return;
+        }
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let tmpdir = sandbox
+            .path()
+            .join(OsString::from_vec(b"tmp-\xff".to_vec()));
+        std::fs::create_dir_all(&tmpdir).unwrap();
+        temp_base_child("non-unicode", &[("TMPDIR", tmpdir.as_os_str())]);
+        temp_base_child("empty", &[("TMPDIR", OsStr::new(""))]);
+        temp_base_child("unset", &[]);
+    }
+
+    /// An archive and a destination whose path holds bytes that are not valid
+    /// Unicode reach `bsdtar` as they are: a lossy spelling names paths that
+    /// do not exist.
+    #[test]
+    fn extraction_takes_paths_that_are_not_valid_unicode() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join(OsString::from_vec(b"base-\xff".to_vec()));
+        std::fs::create_dir_all(&base).unwrap();
+        let archive = base.join("FakeScheme.colors.tar");
+        write_archive(&archive, &[("FakeScheme.colors", "[General]\n")]);
+        let dest = base.join("out");
+
+        extract_archive(&archive, &dest)
+            .expect("the archive and destination under a non-Unicode base did not extract");
+
+        assert_eq!(
+            std::fs::read_to_string(dest.join("FakeScheme.colors")).unwrap(),
+            "[General]\n"
+        );
     }
 
     #[test]

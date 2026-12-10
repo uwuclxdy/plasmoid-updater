@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
 use crate::{
     Config, Error, Event, Failure, FailureKind, Reporter, UpdateResult,
     api::ApiClient,
@@ -20,18 +23,36 @@ pub(crate) fn validate_environment(skip_plasma_detection: bool) -> crate::Result
     Ok(())
 }
 
-/// Fails when `bsdtar` is not on `PATH`. Only installs extract archives, so
-/// only [`update`](crate::update) and [`install`](crate::install) need it.
+/// Fails when `PATH` resolves no program named `bsdtar`. Only installs extract
+/// archives, so only [`update`](crate::update) and [`install`](crate::install)
+/// need it.
 pub(crate) fn require_extractor() -> crate::Result<()> {
-    check_dependency("bsdtar")
+    match find_program("bsdtar") {
+        Some(_) => Ok(()),
+        None => Err(Error::MissingTool { tool: "bsdtar" }),
+    }
 }
 
-fn check_dependency(name: &'static str) -> crate::Result<()> {
-    use std::process::Command;
-    match Command::new("which").arg(name).output() {
-        Ok(output) if output.status.success() => Ok(()),
-        _ => Err(Error::MissingTool { tool: name }),
+/// The search path `execvp` falls back to when `PATH` is unset: glibc's
+/// `confstr(_CS_PATH)` (measured 2026-12-10).
+const DEFAULT_PATH: &str = "/bin:/usr/bin";
+
+/// Returns the first candidate, in `PATH` order, that names a regular file the
+/// caller may execute. An empty entry names the current directory; an empty
+/// `PATH` names nothing.
+fn find_program(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_else(|| OsString::from(DEFAULT_PATH));
+    if path.is_empty() {
+        return None;
     }
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+/// Whether `file`, after symlinks, is a regular file the caller may execute.
+fn is_executable_file(file: &Path) -> bool {
+    file.is_file() && nix::unistd::access(file, nix::unistd::AccessFlags::X_OK).is_ok()
 }
 
 pub(crate) fn fetch_updates(
@@ -325,6 +346,10 @@ fn unverified_message(outcome: &InstallOutcome) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
+
     use crate::testutil::logs::captured_logs_while;
 
     use super::{
@@ -567,36 +592,123 @@ mod tests {
     const CHILD_FLAG: &str = "PLASMOID_UPDATER_ENV_CHILD";
     const MARKER_VAR: &str = "PLASMOID_UPDATER_ENV_MARKER";
 
-    /// The `which` binary the parent resolves, so a child `PATH` can hold it
-    /// alone: tool lookups then run against a path with no tools in it.
-    fn which_on_path() -> std::path::PathBuf {
-        let path = std::env::var_os("PATH")
-            .expect("PATH is unset; the child's tool lookups would fail without `which`");
-        std::env::split_paths(&path)
-            .map(|dir| dir.join("which"))
-            .find(|candidate| candidate.is_file())
-            .expect("no `which` on PATH; the child would read every tool as missing")
+    const EXTRACTOR_CHILD: &str = "PLASMOID_UPDATER_EXTRACTOR_CHILD";
+    const EXTRACTOR_CASE: &str = "PLASMOID_UPDATER_EXTRACTOR_CASE";
+    const EXTRACTOR_MARKER: &str = "PLASMOID_UPDATER_EXTRACTOR_MARKER";
+    const EXTRACTOR_TEST: &str = "utils::tests::require_extractor_searches_path_entries_in_order";
+
+    /// Runs one case of [`require_extractor_searches_path_entries_in_order`] in
+    /// a child process whose `PATH` is `path`, started in `cwd` when one is
+    /// given: setting the environment in-process needs `unsafe`, which the
+    /// workspace forbids.
+    fn extractor_child(case: &str, path: &OsStr, cwd: Option<&Path>) {
+        let sandbox = tempfile::tempdir().unwrap();
+        let marker = sandbox.path().join("done");
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([EXTRACTOR_TEST, "--exact", "--nocapture", "--test-threads=1"])
+            .env_clear()
+            .env("PATH", path)
+            .env(EXTRACTOR_CHILD, "1")
+            .env(EXTRACTOR_CASE, case)
+            .env(EXTRACTOR_MARKER, &marker);
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success() && marker.exists(),
+            "case {case} failed ({}; body completed: {})\n--- stdout\n{}\n--- stderr\n{}",
+            output.status,
+            marker.exists(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 
-    /// Runs the body in a child process whose `PATH` holds `which` and nothing
-    /// else: setting env in-process needs `unsafe`, which the workspace forbids.
+    /// Writes an executable file at `path`: the lookup judges it by its mode
+    /// and never runs it.
+    fn write_script(path: &Path, body: &str) {
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// `require_extractor` needs no `which`: it searches the entries of `PATH`
+    /// in order, takes a regular file the caller may execute through a symlink,
+    /// treats an empty entry as the current directory, and refuses when no
+    /// entry answers.
+    #[test]
+    fn require_extractor_searches_path_entries_in_order() {
+        if std::env::var_os(EXTRACTOR_CHILD).is_some() {
+            let case = std::env::var(EXTRACTOR_CASE).unwrap();
+            let result = super::require_extractor().map_err(|error| error.to_string());
+            let missing = Err("missing required tool: bsdtar".to_string());
+            match case.as_str() {
+                "found"
+                | "found-later-directory"
+                | "found-later-nonexec"
+                | "found-symlink"
+                | "found-cwd" => assert_eq!(result, Ok(()), "case {case}"),
+                "missing-directory" | "missing-nonexec" | "missing-dangling"
+                | "missing-empty-path" => assert_eq!(result, missing, "case {case}"),
+                other => panic!("unknown case {other}"),
+            }
+            std::fs::write(std::env::var_os(EXTRACTOR_MARKER).unwrap(), b"ok").unwrap();
+            return;
+        }
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let second = sandbox.path().join("second");
+        let linked = sandbox.path().join("linked");
+        let elsewhere = sandbox.path().join("elsewhere");
+        let directory = sandbox.path().join("directory");
+        let blocked = sandbox.path().join("blocked");
+        let dangling = sandbox.path().join("dangling");
+        for dir in [
+            &second, &linked, &elsewhere, &directory, &blocked, &dangling,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        write_script(&second.join("bsdtar"), "#!/bin/sh\nexit 0\n");
+        write_script(&elsewhere.join("bsdtar"), "#!/bin/sh\nexit 0\n");
+        std::os::unix::fs::symlink(elsewhere.join("bsdtar"), linked.join("bsdtar")).unwrap();
+        std::fs::create_dir_all(directory.join("bsdtar")).unwrap();
+        std::fs::write(blocked.join("bsdtar"), "#!/bin/sh\nexit 0\n").unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("missing"), dangling.join("bsdtar")).unwrap();
+        for dir in [
+            &second, &linked, &elsewhere, &directory, &blocked, &dangling,
+        ] {
+            assert!(
+                !dir.join("which").exists(),
+                "no case's PATH may hold a `which`"
+            );
+        }
+
+        extractor_child("found", second.as_os_str(), None);
+        let past_directory = std::env::join_paths([&directory, &second]).unwrap();
+        extractor_child("found-later-directory", past_directory.as_os_str(), None);
+        let past_nonexec = std::env::join_paths([&blocked, &second]).unwrap();
+        extractor_child("found-later-nonexec", past_nonexec.as_os_str(), None);
+        extractor_child("found-symlink", linked.as_os_str(), None);
+        extractor_child("found-cwd", OsStr::new(":"), Some(&second));
+        extractor_child("missing-directory", directory.as_os_str(), None);
+        extractor_child("missing-nonexec", blocked.as_os_str(), None);
+        extractor_child("missing-dangling", dangling.as_os_str(), None);
+        extractor_child("missing-empty-path", OsStr::new(""), Some(&second));
+    }
+
+    /// `check` needs no `bsdtar` on `PATH`; `update` and `install` still do.
     #[test]
     fn check_does_not_require_bsdtar_but_installs_do() {
         if std::env::var_os(CHILD_FLAG).is_some() {
             std::fs::write(std::env::var(MARKER_VAR).unwrap(), b"ok").unwrap();
             assert!(
-                super::check_dependency("which").is_ok(),
-                "the child's PATH must resolve `which`, or every tool reads as missing"
-            );
-            assert!(
                 super::validate_environment(true).is_ok(),
                 "check must not need bsdtar on PATH"
             );
-            assert!(
-                matches!(
-                    super::require_extractor(),
-                    Err(crate::Error::MissingTool { tool: "bsdtar" })
-                ),
+            assert_eq!(
+                super::require_extractor().map_err(|error| error.to_string()),
+                Err("missing required tool: bsdtar".to_string()),
                 "update and install still need bsdtar"
             );
             return;
@@ -605,7 +717,6 @@ mod tests {
         let sandbox = tempfile::tempdir().unwrap();
         let path = sandbox.path().join("bin");
         std::fs::create_dir(&path).unwrap();
-        std::fs::copy(which_on_path(), path.join("which")).unwrap();
         let marker = sandbox.path().join("child-done");
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
