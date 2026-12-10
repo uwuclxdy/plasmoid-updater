@@ -2007,6 +2007,7 @@ exit 0
     /// never runs and the direct install decides.
     #[test]
     fn an_id_less_fallback_package_keeps_only_the_direct_route() {
+        const REFUSAL: &str = "the package's metadata.json records no plugin id, which kpackagetool6 needs to install it";
         let dir = tempfile::tempdir().unwrap();
         let archive = tar_holding_files(
             dir.path(),
@@ -2026,21 +2027,28 @@ exit 0
             r#"{"KPlugin": {"Name": "Probe Style", "Version": "1.0"}}"#,
         )
         .unwrap();
-        let component = style(&target);
+        let mut component = style(&target);
+        component.name = "Id-less fallback probe".to_string();
         let temp = dir.path().join("temp");
         std::fs::create_dir_all(&temp).unwrap();
 
         let unpacked = unpack_download(&archive, Ok("download"), &component, "2.0", &temp).unwrap();
 
-        let Unpacked::Fallback { package, .. } = unpacked else {
+        let Unpacked::Fallback { package, .. } = &unpacked else {
             panic!("the package did not take the fallback route");
         };
-        let refused = package.expect_err("the package route is one the tool never installs");
-        assert!(
-            refused.message.contains("records no plugin id"),
-            "{}",
-            refused.message
+        let refused = package
+            .as_ref()
+            .expect_err("the package route is one the tool never installs");
+        assert_eq!(refused.message, REFUSAL);
+        let slot = InstallSlot::new();
+        let lines = captured_logs_while(|| {
+            execute_installation(&unpacked, &component, &slot.acquire()).unwrap();
+        });
+        let expected = format!(
+            "install: \"Id-less fallback probe\": installing its files directly, the package could not be used: {REFUSAL}"
         );
+        assert_eq!(naming(&lines, "Id-less fallback probe"), [&expected]);
     }
 
     /// The warning for a package that could not be used reprs the component

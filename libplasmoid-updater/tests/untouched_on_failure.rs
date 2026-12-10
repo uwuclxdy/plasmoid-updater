@@ -148,16 +148,28 @@ fn assert_untouched(sandbox: &Sandbox, inode: u64) {
     assert!(backups.is_empty(), "the widget was backed up: {backups:?}");
 }
 
-/// The child's run: one update that fails the widget as `kind`, its message
-/// holding `message` when one is given.
-fn assert_one_failure(child: common::Child, kind: FailureKind, message: Option<&str>) {
-    let result = update(&config(&child.store_url), &Quiet).unwrap();
+/// The child's run: one update that fails the widget as `kind`, and its
+/// message.
+fn one_failure(child: &common::Child, kind: FailureKind) -> String {
+    let mut result = update(&config(&child.store_url), &Quiet).unwrap();
     assert!(result.succeeded.is_empty(), "{result:?}");
     assert_eq!(result.failed.len(), 1, "{result:?}");
     assert_eq!(result.failed[0].kind, kind, "{result:?}");
+    result.failed.remove(0).message
+}
+
+/// [`one_failure`], its message holding `message` when one is given.
+fn assert_one_failure(child: common::Child, kind: FailureKind, message: Option<&str>) {
+    let actual = one_failure(&child, kind);
     if let Some(message) = message {
-        assert!(result.failed[0].message.contains(message), "{result:?}");
+        assert!(actual.contains(message), "{actual}");
     }
+    child.done();
+}
+
+/// [`one_failure`] as an install failure with exactly `message`.
+fn assert_one_failure_message(child: common::Child, message: &str) {
+    assert_eq!(one_failure(&child, FailureKind::Install), message);
     child.done();
 }
 
@@ -614,7 +626,10 @@ fn an_over_cap_desktop_package_takes_no_backup_and_restores_nothing() {
 #[test]
 fn a_mixed_id_less_package_takes_no_backup_and_leaves_the_metadata_sibling() {
     if let Some(child) = common::child() {
-        assert_one_failure(child, FailureKind::Install, Some("records no plugin id"));
+        assert_one_failure_message(
+            child,
+            "the package's metadata.json records no plugin id, which kpackagetool6 needs to install it",
+        );
         return;
     }
     let sandbox = Sandbox::new();
@@ -860,7 +875,10 @@ fn a_plasma_style_with_no_installable_route_takes_no_backup_and_restores_nothing
 #[test]
 fn an_id_less_package_takes_no_backup_and_restores_nothing() {
     if let Some(child) = common::child() {
-        assert_one_failure(child, FailureKind::Install, Some("records no plugin id"));
+        assert_one_failure_message(
+            child,
+            "the package's metadata.json records no plugin id, which kpackagetool6 needs to install it",
+        );
         return;
     }
     let sandbox = Sandbox::new();
@@ -876,6 +894,36 @@ fn an_id_less_package_takes_no_backup_and_restores_nothing() {
     });
     sandbox.run_child(
         "an_id_less_package_takes_no_backup_and_restores_nothing",
+        store.url(),
+    );
+    assert_untouched(&sandbox, inode);
+}
+
+/// A widget package whose only metadata is a `metadata.desktop` naming no
+/// plugin id, for a widget whose own metadata names none: the run reaches the
+/// refusal, whose line names no `metadata.json`, before any write.
+#[test]
+fn a_desktop_only_id_less_package_takes_no_backup_and_restores_nothing() {
+    if let Some(child) = common::child() {
+        assert_one_failure_message(
+            child,
+            "the package records no plugin id, which kpackagetool6 needs to install it",
+        );
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let inode = install_widget_without_a_plugin_id(&sandbox);
+    kpackagetool_answering_not_installed(&sandbox);
+    let store = FakeStore::start(Listing {
+        widget: Some(store_widget()),
+        widget_files: Some(&[(
+            "org.fake.widget/metadata.desktop",
+            "[Desktop Entry]\nName=Fake Widget\n",
+        )]),
+        ..Listing::default()
+    });
+    sandbox.run_child(
+        "a_desktop_only_id_less_package_takes_no_backup_and_restores_nothing",
         store.url(),
     );
     assert_untouched(&sandbox, inode);

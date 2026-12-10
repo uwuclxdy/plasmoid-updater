@@ -1422,9 +1422,11 @@ pub(super) fn prepare_package(
     // has written the component.
     if kpackagetool_plugin_id(&package_dir).is_none() {
         return Err(unreadable_metadata(&package_dir).unwrap_or_else(|| {
-            install_failure(
-                "the package records no plugin id, which kpackagetool6 needs to install it",
-            )
+            install_failure(if is_regular_file(&metadata_json) {
+                "the package's metadata.json records no plugin id, which kpackagetool6 needs to install it"
+            } else {
+                "the package records no plugin id, which kpackagetool6 needs to install it"
+            })
         }));
     }
 
@@ -5632,7 +5634,7 @@ exec sleep 30
         assert_eq!(refusal.kind, FailureKind::Install);
         assert_eq!(
             refusal.message,
-            "the package records no plugin id, which kpackagetool6 needs to install it"
+            "the package's metadata.json records no plugin id, which kpackagetool6 needs to install it"
         );
     }
 
@@ -5670,7 +5672,7 @@ exec sleep 30
             assert_eq!(refusal.kind, FailureKind::Install, "{body}");
             assert_eq!(
                 refusal.message,
-                "the package records no plugin id, which kpackagetool6 needs to install it",
+                "the package's metadata.json records no plugin id, which kpackagetool6 needs to install it",
                 "{body}"
             );
         }
@@ -5697,6 +5699,41 @@ exec sleep 30
         let prepared = prepare_package(&extract, &component, "2.0").unwrap();
 
         assert_eq!(prepared, package);
+    }
+
+    /// An over-cap `metadata.desktop` beside a readable id-less
+    /// `metadata.json`: the refusal names the file this module could not read,
+    /// not the missing id.
+    #[test]
+    fn an_over_cap_desktop_beside_an_id_less_json_is_refused_naming_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let extract = dir.path().join("extract");
+        let package = extract.join("org.test.style");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("metadata.json"),
+            r#"{"KPlugin": {"Name": "No Id"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("metadata.desktop"),
+            oversized_desktop("org.test.style"),
+        )
+        .unwrap();
+        let installed = dir.path().join("installed");
+        std::fs::create_dir_all(&installed).unwrap();
+        let component = theme_component(&installed, "org.test.style", ComponentType::PlasmaStyle);
+
+        let refusal = prepare_package(&extract, &component, "2.0").unwrap_err();
+
+        assert_eq!(refusal.kind, FailureKind::Install);
+        assert_eq!(
+            refusal.message,
+            format!(
+                "\"{}\" is larger than the {MAX_METADATA_BYTES}-byte metadata cap",
+                package.join("metadata.desktop").display()
+            )
+        );
     }
 
     /// A package whose only metadata is a readable `metadata.desktop` naming
