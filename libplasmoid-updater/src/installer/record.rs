@@ -455,6 +455,10 @@ enum Refusal {
 /// place or blocking on a FIFO. The error is the one opening it failed with:
 /// it leaves nothing to judge, and whether a record is there at all is for
 /// the caller to prove, by [`absence`] or by the site's listing.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the backup path is the record's text, quoted as data"
+)]
 fn read_state(path: &Path, base: &Path) -> std::io::Result<State> {
     let opened = fs::OpenOptions::new()
         .read(true)
@@ -498,7 +502,7 @@ fn read_state(path: &Path, base: &Path) -> std::io::Result<State> {
         Ok(_) => State::Pending(backup),
         Err(e) if absence(&e).is_some() => State::Lost(backup),
         Err(e) => State::Held {
-            why: format!("its backup {} cannot be looked up ({e})", backup.display()),
+            why: format!("its backup {backup:?} cannot be looked up ({e})"),
             backup: Some(backup),
         },
     })
@@ -520,6 +524,10 @@ fn unreadable(error: &std::io::Error) -> State {
 /// is the component's own name from the record's file name. A path of that
 /// shape under another base is refused apart, since another cache home may
 /// still hold the backup.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the backup paths are quoted as data: Display prints a newline in them raw"
+)]
 fn judge(record: &Path, bytes: &[u8], base: &Path) -> Result<PathBuf, Refusal> {
     let corrupt = |why: &str| Err(Refusal::Corrupt(why.to_owned()));
     if bytes.len() > MAX_RECORD_BYTES {
@@ -564,11 +572,7 @@ fn judge(record: &Path, bytes: &[u8], base: &Path) -> Result<PathBuf, Refusal> {
     let under = backup.ancestors().nth(3).map(normalize_path);
     if under.as_deref() != Some(base) {
         return Err(Refusal::Outside {
-            why: format!(
-                "its backup {} lies outside {}",
-                backup.display(),
-                base.display()
-            ),
+            why: format!("its backup {backup:?} lies outside {base:?}"),
             backup,
         });
     }
@@ -675,6 +679,10 @@ impl RecordRows {
 /// One row per discovered component a pending or kept record belongs to, each
 /// named and placed as that component, or one row named by the record's own
 /// file name when no discovered component sits at its path.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the record path is store-controlled: Display prints a newline in it raw"
+)]
 pub(crate) fn record_rows(sites: &RecordSites, components: &[InstalledComponent]) -> RecordRows {
     let mut rows = RecordRows::default();
     let found = sites.records();
@@ -682,8 +690,8 @@ pub(crate) fn record_rows(sites: &RecordSites, components: &[InstalledComponent]
         let reason = match &record.state {
             State::Pending(_) => INTERRUPTED_INSTALL_REASON.to_string(),
             State::Held { why, .. } => format!(
-                "interrupted install, its install record {} is kept because {why}; check the component, then delete that record to update it",
-                record.path.display()
+                "interrupted install, its install record {:?} is kept because {why}; check the component, then delete that record to update it",
+                record.path
             ),
             State::Lost(_) | State::Corrupt(_) => continue,
         };
@@ -870,7 +878,7 @@ pub(super) enum Prior {
 /// needs put back.
 #[expect(
     clippy::unnecessary_debug_formatting,
-    reason = "the component path is store-controlled: Display prints a newline in it raw"
+    reason = "the component, record and backup paths are store-controlled: Display prints a newline in them raw"
 )]
 pub(super) fn settle_prior(
     sites: &RecordSites,
@@ -888,8 +896,7 @@ pub(super) fn settle_prior(
             return Err(ComponentFailure::new(
                 FailureKind::Install,
                 format!(
-                    "not updating it: an interrupted install may have left the install record {}, but its directory cannot be read ({error}); make that directory readable, then update again",
-                    record.display()
+                    "not updating it: an interrupted install may have left the install record {record:?}, but its directory cannot be read ({error}); make that directory readable, then update again"
                 ),
             ));
         }
@@ -906,8 +913,8 @@ pub(super) fn settle_prior(
                     ComponentFailure::new(
                         FailureKind::Install,
                         format!(
-                            "not updating it: the install record {} an interrupted install left is kept because removing it after restoring its backup failed ({e}); check the component, then delete that record to update it",
-                            record.path.display()
+                            "not updating it: the install record {:?} an interrupted install left is kept because removing it after restoring its backup failed ({e}); check the component, then delete that record to update it",
+                            record.path
                         ),
                     )
                 })?;
@@ -916,10 +923,8 @@ pub(super) fn settle_prior(
             Err(e) => Err(ComponentFailure::new(
                 FailureKind::RestoreFailed,
                 format!(
-                    "an interrupted install may have left it half-written, and restoring its backup {} failed ({}); its install record {} stays so the next run tries again",
-                    backup.display(),
-                    e.message,
-                    record.path.display()
+                    "an interrupted install may have left it half-written, and restoring its backup {backup:?} failed ({}); its install record {:?} stays so the next run tries again",
+                    e.message, record.path
                 ),
             )),
         },
@@ -927,8 +932,8 @@ pub(super) fn settle_prior(
         State::Held { why, .. } => Err(ComponentFailure::new(
             FailureKind::Install,
             format!(
-                "not updating it: the install record {} an interrupted install left is kept because {why}; check the component, then delete that record to update it",
-                record.path.display()
+                "not updating it: the install record {:?} an interrupted install left is kept because {why}; check the component, then delete that record to update it",
+                record.path
             ),
         )),
         State::Corrupt(why) => {
@@ -1023,6 +1028,10 @@ impl Open {
     /// a lost record names no backup that could be restored, so its removal
     /// only warns. An unconfirmed record may never have been written, so its
     /// line asks for the hand removal only if it exists.
+    #[expect(
+        clippy::unnecessary_debug_formatting,
+        reason = "the record path is store-controlled: Display prints a newline in it raw"
+    )]
     pub(super) fn landed(
         self,
         sites: &RecordSites,
@@ -1040,13 +1049,11 @@ impl Open {
         sites.remove_or_err(&record).map_err(|e| {
             let message = if unconfirmed {
                 format!(
-                    "updated, but its install record {}, if the timed-out write left one, could not be removed ({e}), so the KNewStuff registry was not updated; delete that record by hand if it exists, or the next update that can read and write its directory first puts the old version back from its backup",
-                    record.display()
+                    "updated, but its install record {record:?}, if the timed-out write left one, could not be removed ({e}), so the KNewStuff registry was not updated; delete that record by hand if it exists, or the next update that can read and write its directory first puts the old version back from its backup"
                 )
             } else {
                 format!(
-                    "updated, but its install record {} could not be removed ({e}), so the KNewStuff registry was not updated; delete that record by hand, or the next update that can read and write its directory first puts the old version back from its backup",
-                    record.display()
+                    "updated, but its install record {record:?} could not be removed ({e}), so the KNewStuff registry was not updated; delete that record by hand, or the next update that can read and write its directory first puts the old version back from its backup"
                 )
             };
             ComponentFailure::new(FailureKind::Registry, message)
@@ -1070,6 +1077,10 @@ impl Open {
 /// [`judge`] accepts; the error's message is the one the unprotected warning
 /// names, its `gave_up_at_bound` says the record may still appear, and its
 /// `process_may_still_run` says a process the write started may still run.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the backup path is store-controlled: Display prints a newline in it raw"
+)]
 fn write_record(
     sites: &RecordSites,
     record: &Path,
@@ -1081,7 +1092,7 @@ fn write_record(
     if !sites.covers(component) || judge(record, &bytes, &sites.base).is_err() {
         return Err(ComponentFailure::new(
             FailureKind::Install,
-            format!("{} cannot be recorded", backup.display()),
+            format!("{backup:?} cannot be recorded"),
         ));
     }
     if sites.system {
@@ -1686,7 +1697,7 @@ mod tests {
         assert_eq!(
             failure.message,
             format!(
-                "not updating it: an interrupted install may have left the install record {}, but its directory cannot be read (Permission denied (os error 13)); make that directory readable, then update again",
+                "not updating it: an interrupted install may have left the install record \"{}\", but its directory cannot be read (Permission denied (os error 13)); make that directory readable, then update again",
                 record.display()
             )
         );
@@ -2453,7 +2464,7 @@ mod tests {
             assert_eq!(
                 failure.message,
                 format!(
-                    "updated, but its install record {}, if the timed-out write left one, could not be removed (sudo timed out after 5 s), so the KNewStuff registry was not updated; delete that record by hand if it exists, or the next update that can read and write its directory first puts the old version back from its backup",
+                    "updated, but its install record \"{}\", if the timed-out write left one, could not be removed (sudo timed out after 5 s), so the KNewStuff registry was not updated; delete that record by hand if it exists, or the next update that can read and write its directory first puts the old version back from its backup",
                     record_path(&component).display()
                 )
             );
@@ -2547,7 +2558,7 @@ mod tests {
                 Some((
                     FailureKind::Registry,
                     format!(
-                        "updated, but its install record {} could not be removed (sudo command failed: ), so the KNewStuff registry was not updated; delete that record by hand, or the next update that can read and write its directory first puts the old version back from its backup",
+                        "updated, but its install record \"{}\" could not be removed (sudo command failed: ), so the KNewStuff registry was not updated; delete that record by hand, or the next update that can read and write its directory first puts the old version back from its backup",
                         record.display()
                     )
                 ))
@@ -2858,17 +2869,11 @@ mod tests {
 
         let lines = crate::testutil::logs::captured_logs_while(|| repair(&sites));
 
-        let named = naming(&lines, "WARN r-unrepaired");
         let shown = root.display();
-        let prefix = format!(
-            "restore: failed to restore \"{shown}/forged\\nWARN r-unrepaired/S.colors\" from its backup \"{shown}/base/2020-01-01T00-00-00/color-schemes/S.colors\" ("
+        let expected = format!(
+            "restore: failed to restore \"{shown}/forged\\nWARN r-unrepaired/S.colors\" from its backup \"{shown}/base/2020-01-01T00-00-00/color-schemes/S.colors\" (restore file: \"{shown}/forged\\nWARN r-unrepaired/S.colors\": Is a directory (os error 21)); its install record stays, so the next run tries again"
         );
-        assert!(
-            named.len() == 1
-                && named[0].starts_with(&prefix)
-                && named[0].ends_with("); its install record stays, so the next run tries again"),
-            "{lines:?}"
-        );
+        assert_eq!(naming(&lines, "WARN r-unrepaired"), [&expected]);
     }
 
     #[test]
@@ -2985,5 +2990,253 @@ mod tests {
             "restore: restored \"{root}/forged\\nINFO r-prior/S.colors\" from \"{root}/base/2020-01-01T00-00-00/color-schemes/S.colors\" before updating it"
         );
         assert_eq!(naming(&lines, "INFO r-prior"), [&expected]);
+    }
+
+    /// The message [`settle_prior`] refuses the component `S.colors` in `site`
+    /// with.
+    fn settle_refusal(sites: &RecordSites, site: &Path) -> String {
+        let installed = InstalledComponent::new(
+            "S",
+            "S.colors",
+            ComponentType::ColorScheme,
+            site.join("S.colors"),
+        );
+        let slot = super::super::InstallSlot::new();
+        let settled = settle_prior(sites, &installed, &slot.acquire());
+        let Err(failure) = settled else {
+            panic!("the install went on");
+        };
+        failure.message
+    }
+
+    #[test]
+    fn a_kept_records_refusal_quotes_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sites, site) = site_at(dir.path(), "forged\nERROR r-kept");
+        std::fs::create_dir_all(record_path(&site.join("S.colors"))).unwrap();
+
+        assert_eq!(
+            settle_refusal(&sites, &site),
+            format!(
+                "not updating it: the install record \"{}/forged\\nERROR r-kept/.S.colors.plasmoid-updater-backup\" an interrupted install left is kept because it is not a regular file; check the component, then delete that record to update it",
+                dir.path().display()
+            )
+        );
+    }
+
+    #[test]
+    fn a_failed_restore_before_an_install_quotes_its_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (sites, site) = site_at(root, "forged\nERROR r-half");
+        let (component, _) = pending(root, &site);
+        // A file cannot replace a directory that holds something.
+        std::fs::remove_file(&component).unwrap();
+        std::fs::create_dir_all(component.join("kept")).unwrap();
+
+        let refusal = settle_refusal(&sites, &site);
+
+        let root = root.display();
+        let site = format!("{root}/forged\\nERROR r-half");
+        assert_eq!(
+            refusal,
+            format!(
+                "an interrupted install may have left it half-written, and restoring its backup \"{root}/base/2020-01-01T00-00-00/color-schemes/S.colors\" failed (restore file: \"{site}/S.colors\": Is a directory (os error 21)); its install record \"{site}/.S.colors.plasmoid-updater-backup\" stays so the next run tries again"
+            )
+        );
+    }
+
+    #[test]
+    fn a_record_in_an_unlistable_site_is_quoted_in_the_refusal() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if privilege::is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (sites, site) = site_at(dir.path(), "forged\nERROR r-unlisted");
+        let record = record_path(&site.join("S.colors"));
+        std::fs::write(&record, b"x\n").unwrap();
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&site, std::fs::Permissions::from_mode(0o311)).unwrap();
+
+        let refusal = settle_refusal(&sites, &site);
+
+        std::fs::set_permissions(&site, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            refusal,
+            format!(
+                "not updating it: an interrupted install may have left the install record \"{}/forged\\nERROR r-unlisted/.S.colors.plasmoid-updater-backup\", but its directory cannot be read (Permission denied (os error 13)); make that directory readable, then update again",
+                dir.path().display()
+            )
+        );
+    }
+
+    /// The component is restored through the fake `sudo`, whose `rm` then
+    /// fails, so the record stays and the refusal names it.
+    #[test]
+    fn a_settled_record_that_cannot_be_removed_is_quoted_in_the_refusal() {
+        const TEST: &str = "a_settled_record_that_cannot_be_removed_is_quoted_in_the_refusal";
+        if privilege::is_root() {
+            return;
+        }
+        if let Some(root) = super::super::backup::tests::backup_child_root(TEST) {
+            super::super::backup::tests::assert_fake_sudo(&root);
+            let (user_sites, site) = site_at(&root, "forged\nERROR r-settled");
+            pending(&root, &site);
+            let sites = RecordSites {
+                system: true,
+                ..user_sites
+            };
+
+            assert_eq!(
+                settle_refusal(&sites, &site),
+                format!(
+                    "not updating it: the install record \"{}/forged\\nERROR r-settled/.S.colors.plasmoid-updater-backup\" an interrupted install left is kept because removing it after restoring its backup failed (sudo command failed: ); check the component, then delete that record to update it",
+                    root.display()
+                )
+            );
+            std::fs::write(root.join("done"), b"ok").unwrap();
+            return;
+        }
+        let child = super::super::backup::tests::run_sudo_child(
+            "installer::record::tests",
+            TEST,
+            "case \"$1\" in rm) exit 1 ;; *) exec \"$@\" ;; esac\n",
+        );
+        assert!(
+            child.output.status.success() && child.root.join("done").exists(),
+            "child failed ({})\n--- stderr\n{}",
+            child.output.status,
+            String::from_utf8_lossy(&child.output.stderr),
+        );
+    }
+
+    /// Both lines a landed install prints for a record it cannot remove quote
+    /// that record.
+    #[test]
+    fn a_record_left_after_the_files_land_is_quoted_in_the_refusal() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if privilege::is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (sites, site) = site_at(dir.path(), "forged\nERROR r-landed");
+        let record = record_path(&site.join("S.colors"));
+        std::fs::write(&record, b"x\n").unwrap();
+        std::fs::set_permissions(&site, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let slot = super::super::InstallSlot::new();
+        let guard = slot.acquire();
+
+        let refusals = [Open::Written(record.clone()), Open::Unconfirmed(record)]
+            .map(|open| open.landed(&sites, &guard).unwrap_err().message);
+
+        std::fs::set_permissions(&site, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shown = format!(
+            "\"{}/forged\\nERROR r-landed/.S.colors.plasmoid-updater-backup\"",
+            dir.path().display()
+        );
+        assert_eq!(
+            refusals,
+            [
+                format!(
+                    "updated, but its install record {shown} could not be removed (Permission denied (os error 13)), so the KNewStuff registry was not updated; delete that record by hand, or the next update that can read and write its directory first puts the old version back from its backup"
+                ),
+                format!(
+                    "updated, but its install record {shown}, if the timed-out write left one, could not be removed (Permission denied (os error 13)), so the KNewStuff registry was not updated; delete that record by hand if it exists, or the next update that can read and write its directory first puts the old version back from its backup"
+                ),
+            ]
+        );
+    }
+
+    /// A cache directory whose name holds a newline gives a backup path no
+    /// record can hold, so the install runs unprotected and says so on one
+    /// line.
+    #[test]
+    fn an_unrecordable_backup_line_quotes_the_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (user_sites, site) = site_at(dir.path(), "schemes");
+        let sites = RecordSites {
+            base: dir.path().join("forged\nWARN r-unrecorded"),
+            ..user_sites
+        };
+        let backup = sites
+            .base
+            .join("2020-01-01T00-00-00/color-schemes/S.colors");
+        let installed = InstalledComponent::new(
+            "S",
+            "S.colors",
+            ComponentType::ColorScheme,
+            site.join("S.colors"),
+        );
+        let slot = super::super::InstallSlot::new();
+
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            let open = Open::write(
+                &sites,
+                &installed,
+                Some(&backup),
+                Prior::None,
+                &slot.acquire(),
+            );
+            assert!(matches!(open, Open::None));
+        });
+
+        let expected = format!(
+            "record: \"S\": installing it unprotected: no install record could be written (\"{}/forged\\nWARN r-unrecorded/2020-01-01T00-00-00/color-schemes/S.colors\" cannot be recorded), so if this run is killed mid-install, no later run can restore it",
+            dir.path().display()
+        );
+        assert_eq!(naming(&lines, "WARN r-unrecorded"), [&expected]);
+    }
+
+    #[test]
+    fn a_backup_outside_the_base_is_refused_quoting_both_paths() {
+        let record = Path::new("/r/schemes/.S.colors.plasmoid-updater-backup");
+        let outside = Path::new("/other/2020-01-01T00-00-00/color-schemes/S.colors");
+
+        assert_eq!(
+            judge(
+                record,
+                &line(outside),
+                Path::new("/r/forged\nWARN r-outside")
+            ),
+            Err(Refusal::Outside {
+                why: "its backup \"/other/2020-01-01T00-00-00/color-schemes/S.colors\" lies outside \"/r/forged\\nWARN r-outside\""
+                    .to_string(),
+                backup: outside.to_path_buf(),
+            })
+        );
+    }
+
+    /// A record holds its backup on one line, so the path it names can carry no
+    /// newline; it is quoted as every other path is.
+    #[test]
+    fn a_backup_that_cannot_be_looked_up_is_quoted() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if privilege::is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (sites, site) = site_at(root, "schemes");
+        let (component, backup) = pending(root, &site);
+        let closed = root.join("base/2020-01-01T00-00-00");
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let state = read_state(&record_path(&component), &sites.base).ok();
+
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            state,
+            Some(State::Held {
+                why: format!(
+                    "its backup \"{}/base/2020-01-01T00-00-00/color-schemes/S.colors\" cannot be looked up (Permission denied (os error 13))",
+                    root.display()
+                ),
+                backup: Some(backup),
+            })
+        );
     }
 }

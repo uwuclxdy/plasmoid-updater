@@ -79,9 +79,7 @@ pub(crate) fn create_temp_dir() -> Result<tempfile::TempDir, ComponentFailure> {
     tempfile::Builder::new()
         .prefix("plasmoid-updater-")
         .tempdir_in(&base)
-        .map_err(|e| {
-            ComponentFailure::new(FailureKind::Install, format!("{}: {e}", base.display()))
-        })
+        .map_err(|e| ComponentFailure::io(FailureKind::Install, &base, e))
 }
 
 /// Removes the download directories a killed run left in the temp dir.
@@ -347,7 +345,7 @@ pub(crate) fn download_package(
             fs::remove_file(&dest).ok();
             return Err(ComponentFailure::new(
                 FailureKind::Checksum,
-                format!("checksum mismatch: expected {expected}, got {actual}"),
+                format!("checksum mismatch: expected {expected:?}, got {actual}"),
             ));
         }
         log::debug!(target: "checksum", "verified md5 for {file_name:?}");
@@ -1253,6 +1251,23 @@ exec "$PU_TEST_REAL_BSDTAR" "$@"
             .filter(|line| line.contains("DEBUG w-chmod"))
             .collect();
         assert_eq!(named, [&expected]);
+    }
+
+    #[test]
+    fn a_checksum_mismatch_prints_the_stores_checksum_in_debug_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = serve_once(Vec::new());
+        let update = update_fixture(&url, Some("0\nERROR w-checksum"), None);
+        let client = reqwest::blocking::Client::new();
+
+        let failure = download_package(&update, &client, dir.path(), &()).unwrap_err();
+
+        assert_eq!(failure.kind, FailureKind::Checksum);
+        // The md5 of no bytes.
+        assert_eq!(
+            failure.message,
+            "checksum mismatch: expected \"0\\nERROR w-checksum\", got d41d8cd98f00b204e9800998ecf8427e"
+        );
     }
 
     /// The download's file name is the store URL's last segment, which the

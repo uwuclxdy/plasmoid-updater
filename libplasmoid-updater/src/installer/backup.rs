@@ -240,37 +240,34 @@ fn unsearchable_level(base: &Path) -> Option<&Path> {
 }
 
 /// The refusal for a system backup path level the invoking user cannot search,
-/// naming the level and the fix to paste when the path is valid UTF-8.
+/// naming the level and, when [`shell_quote`] can spell it, the fix to paste.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the backup base is quoted as data: Display prints a newline in it raw"
+)]
 fn unsearchable_failure(base: &Path, level: &Path) -> ComponentFailure {
-    match level.to_str() {
-        Some(level) => ComponentFailure::new(
-            FailureKind::Install,
-            format!(
-                "refusing to write a system backup into {}: {level} is not searchable by this user: sudo chmod 755 {}",
-                base.display(),
-                shell_quote(level),
-            ),
-        ),
-        // A non-UTF-8 path cannot be shell-quoted losslessly, so the hint names
-        // the path instead of a pasteable command that would run against a
-        // different directory.
-        None => ComponentFailure::new(
-            FailureKind::Install,
-            format!(
-                "refusing to write a system backup into {}: {level:?} is not searchable by this user",
-                base.display(),
-            ),
-        ),
-    }
+    let refusal = format!(
+        "refusing to write a system backup into {base:?}: {level:?} is not searchable by this user"
+    );
+    ComponentFailure::new(
+        FailureKind::Install,
+        match shell_quote(level) {
+            Some(quoted) => format!("{refusal}: sudo chmod 755 {quoted}"),
+            None => refusal,
+        },
+    )
 }
 
 /// The refusal for a system backups base the trust check did not accept.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the backup base is quoted as data: Display prints a newline in it raw"
+)]
 fn untrusted_base_failure(base: &Path) -> ComponentFailure {
     ComponentFailure::new(
         FailureKind::Install,
         format!(
-            "refusing to write a system backup into {}: it, or a directory above it, is a symlink, not owned by root, or writable by group or others",
-            base.display()
+            "refusing to write a system backup into {base:?}: it, or a directory above it, is a symlink, not owned by root, or writable by group or others"
         ),
     )
 }
@@ -418,32 +415,31 @@ fn not_writable_failure(dir: &Path, source: Option<&std::io::Error>) -> Componen
 }
 
 /// The full chown-hint message: the directory that refused the write, the
-/// operating system's own error when one names a different cause, and the
-/// command to paste, whose path is shell-quoted.
+/// operating system's own error when one names a different cause, and, when
+/// [`shell_quote`] can spell the path, the command to paste.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the cache path is quoted as data: Display prints a newline in it raw"
+)]
 fn chown_hint(dir: &Path, source: Option<&std::io::Error>, cache_dir: &Path) -> String {
     let reason = source.map_or_else(String::new, |e| format!(": {e}"));
-    match cache_dir.to_str() {
-        Some(cache) => format!(
-            "{}{reason}; {} is not writable by this user: sudo chown -R \"$USER\": {}",
-            dir.display(),
-            cache_dir.display(),
-            shell_quote(cache),
-        ),
-        // A non-UTF-8 path cannot be shell-quoted losslessly, so the hint names
-        // the path instead of a pasteable command that would run against a
-        // different directory.
-        None => format!(
-            "{}{reason}; {:?} is not writable by this user",
-            dir.display(),
-            cache_dir,
-        ),
+    let hint = format!("{dir:?}{reason}; {cache_dir:?} is not writable by this user");
+    match shell_quote(cache_dir) {
+        Some(quoted) => format!("{hint}: sudo chown -R \"$USER\": {quoted}"),
+        None => hint,
     }
 }
 
-/// Single-quotes `path` for the shell command the hint asks the user to paste:
-/// a `'` becomes `'\''`, so a path holding a space or a quote survives.
-fn shell_quote(path: &str) -> String {
-    format!("'{}'", path.replace('\'', "'\\''"))
+/// Single-quotes `path` for the shell command a hint asks the user to paste: a
+/// `'` becomes `'\''`, so a path holding a space or a quote survives.
+///
+/// `None` for a path the command cannot carry: one that is not UTF-8, which no
+/// `String` holds unaltered, so the command would run against a different
+/// directory, and one holding a control character, which a one-line command
+/// cannot show: a newline would split the message's line.
+fn shell_quote(path: &Path) -> Option<String> {
+    let path = path.to_str()?;
+    (!path.contains(char::is_control)).then(|| format!("'{}'", path.replace('\'', "'\\''")))
 }
 
 fn remove_backup_file(path: &Path, system: bool) -> std::io::Result<()> {
@@ -533,11 +529,15 @@ pub(crate) fn restore_component(
     Ok(())
 }
 
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the source path is store-controlled: Display prints a newline in it raw"
+)]
 pub(super) fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), ComponentFailure> {
     if !src.is_dir() {
         return Err(ComponentFailure::new(
             FailureKind::Install,
-            format!("source is not a directory: {}", src.display()),
+            format!("source is not a directory: {src:?}"),
         ));
     }
 
@@ -2271,7 +2271,7 @@ pub(in crate::installer) mod tests {
             assert_eq!(
                 refusal.message,
                 format!(
-                    "refusing to write a system backup into {}: it, or a directory above it, is a symlink, not owned by root, or writable by group or others",
+                    "refusing to write a system backup into \"{}\": it, or a directory above it, is a symlink, not owned by root, or writable by group or others",
                     system_base.display()
                 ),
             );
@@ -2329,10 +2329,80 @@ pub(in crate::installer) mod tests {
         assert_eq!(
             message,
             format!(
-                "{}: Permission denied (os error 13); {} is not writable by this user: sudo chown -R \"$USER\": '/home/a b'\\''c/.cache/plasmoid-updater'",
+                "\"{}\": Permission denied (os error 13); \"{}\" is not writable by this user: sudo chown -R \"$USER\": '/home/a b'\\''c/.cache/plasmoid-updater'",
                 dir.display(),
                 cache_dir.display(),
             )
+        );
+    }
+
+    /// The refusing directory is quoted whatever it holds; the fix keeps its
+    /// pasteable command only while the path it names fits on the line.
+    #[test]
+    fn the_chown_hint_quotes_its_paths_and_pastes_no_path_holding_a_newline() {
+        let refused = std::io::Error::from_raw_os_error(13);
+        let forged = Path::new("/cache/forged\nERROR b-chown");
+
+        let hints = [
+            Path::new("/cache/plasmoid-updater"),
+            forged,
+            Path::new("/cache/\x1b[31m"),
+        ]
+        .map(|cache_dir| chown_hint(forged, Some(&refused), cache_dir));
+
+        assert_eq!(
+            hints,
+            [
+                "\"/cache/forged\\nERROR b-chown\": Permission denied (os error 13); \"/cache/plasmoid-updater\" is not writable by this user: sudo chown -R \"$USER\": '/cache/plasmoid-updater'",
+                "\"/cache/forged\\nERROR b-chown\": Permission denied (os error 13); \"/cache/forged\\nERROR b-chown\" is not writable by this user",
+                "\"/cache/forged\\nERROR b-chown\": Permission denied (os error 13); \"/cache/\\u{1b}[31m\" is not writable by this user",
+            ]
+        );
+    }
+
+    /// The base is quoted whatever it holds; the fix names the level, and is
+    /// left out for one no single line can spell.
+    #[test]
+    fn an_unsearchable_refusal_quotes_its_paths_and_pastes_no_path_holding_a_newline() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let base = Path::new("/r/forged\nERROR b-search/backups");
+        let not_utf8 = PathBuf::from(std::ffi::OsString::from_vec(b"/r/\xff\nERROR b".to_vec()));
+
+        assert_eq!(
+            [
+                (base, Path::new("/r")),
+                (base, Path::new("/r/forged\nERROR b-search")),
+                (&not_utf8, &not_utf8),
+            ]
+            .map(|(base, level)| unsearchable_failure(base, level).message),
+            [
+                "refusing to write a system backup into \"/r/forged\\nERROR b-search/backups\": \"/r\" is not searchable by this user: sudo chmod 755 '/r'",
+                "refusing to write a system backup into \"/r/forged\\nERROR b-search/backups\": \"/r/forged\\nERROR b-search\" is not searchable by this user",
+                "refusing to write a system backup into \"/r/\\xFF\\nERROR b\": \"/r/\\xFF\\nERROR b\" is not searchable by this user",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_untrusted_base_refusal_quotes_the_base() {
+        assert_eq!(
+            untrusted_base_failure(Path::new("/r/forged\nERROR b-trust")).message,
+            "refusing to write a system backup into \"/r/forged\\nERROR b-trust\": it, or a directory above it, is a symlink, not owned by root, or writable by group or others"
+        );
+    }
+
+    #[test]
+    fn a_source_that_is_no_directory_is_quoted() {
+        let failure = copy_dir_recursive(
+            Path::new("/nonexistent/forged\nERROR b-source"),
+            Path::new("/nonexistent/destination"),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            failure.message,
+            "source is not a directory: \"/nonexistent/forged\\nERROR b-source\""
         );
     }
 
@@ -2434,7 +2504,7 @@ pub(in crate::installer) mod tests {
         assert_eq!(
             refusal.message,
             format!(
-                "refusing to write a system backup into {}: {} is not searchable by this user: sudo chmod 755 '{}'",
+                "refusing to write a system backup into \"{}\": \"{}\" is not searchable by this user: sudo chmod 755 '{}'",
                 system_base.display(),
                 system_base.display(),
                 system_base.display(),
@@ -2447,7 +2517,8 @@ pub(in crate::installer) mod tests {
     }
 
     /// The refusal for an unsearchable level names the level itself (an
-    /// existing base or an existing parent) and its fix, both shell-quoted.
+    /// existing base or an existing parent) and its fix, whose path is
+    /// shell-quoted.
     #[test]
     fn an_unsearchable_system_backup_base_or_parent_is_refused_naming_the_level() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2467,7 +2538,7 @@ pub(in crate::installer) mod tests {
         assert_eq!(
             refusal.message,
             format!(
-                "refusing to write a system backup into {}: {} is not searchable by this user: sudo chmod 755 '{}'",
+                "refusing to write a system backup into \"{}\": \"{}\" is not searchable by this user: sudo chmod 755 '{}'",
                 base.display(),
                 base.display(),
                 base.display(),
@@ -2485,7 +2556,7 @@ pub(in crate::installer) mod tests {
         assert_eq!(
             refusal.message,
             format!(
-                "refusing to write a system backup into {}: {} is not searchable by this user: sudo chmod 755 '{}'",
+                "refusing to write a system backup into \"{}\": \"{}\" is not searchable by this user: sudo chmod 755 '{}'",
                 base.display(),
                 parent.display(),
                 parent.display(),
@@ -2512,7 +2583,7 @@ pub(in crate::installer) mod tests {
         assert_eq!(
             refusal.message,
             format!(
-                "refusing to write a system backup into {}: it, or a directory above it, is a symlink, not owned by root, or writable by group or others",
+                "refusing to write a system backup into \"{}\": it, or a directory above it, is a symlink, not owned by root, or writable by group or others",
                 base.display()
             ),
         );
@@ -2548,7 +2619,7 @@ pub(in crate::installer) mod tests {
         assert_eq!(
             message,
             format!(
-                "{}: {source}; {cache_dir:?} is not writable by this user",
+                "\"{}\": {source}; {cache_dir:?} is not writable by this user",
                 dir.display(),
             ),
             "the non-UTF-8 hint must name every clause"

@@ -21,7 +21,9 @@ use std::{
 };
 
 use crate::{
-    Failure, FailureKind, Reporter, registry,
+    Failure, FailureKind, Reporter,
+    error::escaped_line,
+    registry,
     types::{AvailableUpdate, ComponentType, InstalledComponent},
 };
 use backup::{backup_component, restore_component};
@@ -89,16 +91,27 @@ impl ComponentFailure {
         }
     }
 
+    #[expect(
+        clippy::unnecessary_debug_formatting,
+        reason = "the path is store-controlled: Display prints a newline in it raw"
+    )]
     pub(crate) fn io(kind: FailureKind, path: &Path, source: std::io::Error) -> Self {
         Self {
             kind,
-            message: format!("{}: {source}", path.display()),
+            message: format!("{path:?}: {source}"),
             process_may_still_run: false,
             kept_pipes_open: false,
             gave_up_at_bound: false,
             refused_as_no_archive: false,
             source: Some(source),
         }
+    }
+
+    /// The message for a log line that holds it whole: it quotes its own names
+    /// and paths, so the line adds no quotes of its own, and what a tool
+    /// printed on several lines stays on one.
+    fn message_line(&self) -> String {
+        escaped_line(&self.message)
     }
 
     pub(crate) fn into_failure(self, component: InstalledComponent) -> Failure {
@@ -456,9 +469,9 @@ fn execute_installation(
                 Err(refused) => {
                     log::warn!(
                         target: "install",
-                        "{:?}: installing its files directly, the package could not be used: {:?}",
+                        "{:?}: installing its files directly, the package could not be used: {}",
                         component.name,
-                        refused.message,
+                        refused.message_line(),
                     );
                     return install::install_direct(
                         &install::resolve_direct_source(tree, component)?,
@@ -474,9 +487,9 @@ fn execute_installation(
                 Err(e) => {
                     log::warn!(
                         target: "install",
-                        "{:?}: falling back to a direct install: {:?}",
+                        "{:?}: falling back to a direct install: {}",
                         component.name,
-                        e.message,
+                        e.message_line(),
                     );
                     install::install_direct(
                         &install::resolve_direct_source(tree, component)?,
@@ -562,7 +575,10 @@ fn write_registry_entry(
     registry::update_registry_after_install(update).map_err(|e| {
         ComponentFailure::new(
             FailureKind::Registry,
-            format!("installed, but the KNewStuff registry could not be updated: {e}"),
+            format!(
+                "installed, but the KNewStuff registry could not be updated: {}",
+                e.quoted()
+            ),
         )
     })
 }
@@ -713,9 +729,8 @@ fn handle_installation_failure(
         return Err(ComponentFailure::new(
             FailureKind::Install,
             format!(
-                "install failed ({}), and {suspect} may still be running; the backup was kept at {}",
-                original_error.message,
-                backup_path.display()
+                "install failed ({}), and {suspect} may still be running; the backup was kept at {backup_path:?}",
+                original_error.message
             ),
         ));
     }
@@ -756,6 +771,89 @@ mod tests {
             is_system: false,
             release_date: String::new(),
         }
+    }
+
+    #[test]
+    fn an_io_failure_names_its_path_in_debug_form() {
+        let failure = ComponentFailure::io(
+            FailureKind::Install,
+            Path::new("/r/forged\nERROR m-io"),
+            std::io::Error::from_raw_os_error(28),
+        );
+
+        assert_eq!(
+            failure.message,
+            "\"/r/forged\\nERROR m-io\": No space left on device (os error 28)"
+        );
+    }
+
+    /// What a tool printed stays as it printed it in the message, and takes one
+    /// line in the log line that holds the message whole.
+    #[test]
+    fn a_message_line_holds_a_tools_output_on_one_line() {
+        let failure = ComponentFailure::new(
+            FailureKind::Install,
+            "kpackagetool6 failed: Error: \"x\"\nWARN m-tool",
+        );
+
+        assert_eq!(
+            failure.message_line(),
+            "kpackagetool6 failed: Error: \"x\"\\nWARN m-tool"
+        );
+        assert_eq!(
+            failure.message,
+            "kpackagetool6 failed: Error: \"x\"\nWARN m-tool"
+        );
+    }
+
+    #[test]
+    fn a_kept_backup_is_named_in_debug_form() {
+        let component = color_scheme(Path::new("/r/FakeScheme.colors"));
+        let mut failure = ComponentFailure::new(FailureKind::Install, "the tool timed out");
+        failure.process_may_still_run = true;
+        let slot = InstallSlot::new();
+
+        let refusal = handle_installation_failure(
+            Path::new("/r/forged\nERROR m-kept/FakeScheme.colors"),
+            &component,
+            &failure,
+            &slot.acquire(),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            refusal.message,
+            "install failed (the tool timed out), and the tool that failed it may still be running; the backup was kept at \"/r/forged\\nERROR m-kept/FakeScheme.colors\""
+        );
+    }
+
+    /// Both halves of the double failure keep their paths quoted once.
+    #[test]
+    fn a_failed_restore_quotes_each_path_once() {
+        let root = tempfile::tempdir().unwrap();
+        let backup = root.path().join("backup");
+        std::fs::write(&backup, b"old").unwrap();
+        // A non-empty directory cannot take a file's rename.
+        let target = root.path().join("forged\nERROR m-restore");
+        std::fs::create_dir_all(target.join("occupant")).unwrap();
+        let failure = ComponentFailure::io(
+            FailureKind::Install,
+            &target,
+            std::io::Error::from_raw_os_error(28),
+        );
+        let slot = InstallSlot::new();
+
+        let refusal =
+            handle_installation_failure(&backup, &color_scheme(&target), &failure, &slot.acquire())
+                .unwrap_err();
+
+        let shown = format!("\"{}/forged\\nERROR m-restore\"", root.path().display());
+        assert_eq!(
+            refusal.message,
+            format!(
+                "install failed ({shown}: No space left on device (os error 28)) and backup restore also failed (restore file: {shown}: Is a directory (os error 21))"
+            )
+        );
     }
 
     #[test]
@@ -1945,8 +2043,9 @@ exit 0
         );
     }
 
-    /// The warning for a package that could not be used reprs both the
-    /// component name and the refusal it carries.
+    /// The warning for a package that could not be used reprs the component
+    /// name and keeps the refusal on its line, with no second level of quotes
+    /// around the paths it quotes.
     #[test]
     fn a_used_directly_fallback_warn_reprs_the_store_text() {
         let root = tempfile::tempdir().unwrap();
@@ -1961,22 +2060,20 @@ exit 0
             tree,
             package: Err(ComponentFailure::new(
                 FailureKind::Install,
-                "refused\nWARN fb-message",
+                "\"/package\" refused\nWARN fb-message",
             )),
         };
         let slot = InstallSlot::new();
-        let expected = format!(
-            "{:?}: installing its files directly, the package could not be used: {:?}",
-            component.name, "refused\nWARN fb-message"
-        );
 
         let lines = captured_logs_while(|| {
             execute_installation(&unpacked, &component, &slot.acquire()).unwrap();
         });
 
-        assert!(
-            lines.iter().any(|line| line.contains(&expected)),
-            "the direct-install warning did not repr the store text: {lines:?}"
+        assert_eq!(
+            naming(&lines, "WARN fb-name"),
+            [
+                "install: \"Fallback warn\\nWARN fb-name\": installing its files directly, the package could not be used: \"/package\" refused\\nWARN fb-message"
+            ]
         );
         assert_eq!(
             std::fs::read_to_string(target.join("colors/colors")).unwrap(),
@@ -1985,8 +2082,8 @@ exit 0
         );
     }
 
-    /// The warning for a failed package install reprs its message too, which
-    /// can carry a store-controlled path.
+    /// The warning for a failed package install prints the path its message
+    /// names in one level of quotes.
     #[test]
     fn a_failed_package_install_warn_reprs_its_message() {
         let root = tempfile::tempdir().unwrap();
@@ -2012,23 +2109,79 @@ exit 0
             package: Ok(package),
         };
         let slot = InstallSlot::new();
-        let expected = format!("{:?}: falling back to a direct install: ", component.name);
+        let direct = "install: installing \"Fallback failed\\nWARN fb2-name\" directly: its directory name differs from the plugin id \"org.test.differs\"";
+        let expected = format!(
+            "install: \"Fallback failed\\nWARN fb2-name\": falling back to a direct install: \"{}/forged\\nWARN fb2-path\": File exists (os error 17)",
+            root.path().display()
+        );
 
         let lines = captured_logs_while(|| {
             drop(execute_installation(&unpacked, &component, &slot.acquire()));
         });
 
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains(&expected) && line.contains("forged\\nWARN fb2-path")),
-            "the fallback warning did not repr the failure message: {lines:?}"
+        assert_eq!(naming(&lines, "WARN fb2-name"), [direct, &expected]);
+    }
+
+    const TWO_LINE_TOOL_CHILD: &str =
+        "installer::tests::a_tool_that_failed_on_two_lines_takes_one_fallback_line";
+
+    /// The fallback warning keeps what a failed `kpackagetool6` printed on one
+    /// line, adding no quotes to the ones the tool printed.
+    #[test]
+    fn a_tool_that_failed_on_two_lines_takes_one_fallback_line() {
+        if let Some(root) = std::env::var_os("PU_TEST_TWO_LINE_TOOL").map(PathBuf::from) {
+            let target = root.join("org.test.style");
+            let mut component = style(&target);
+            component.name = "Two lines".to_string();
+            component.directory_name = "org.test.style".to_string();
+            let unpacked = Unpacked::Fallback {
+                tree: root.join("tree"),
+                package: Ok(root.join("package")),
+            };
+            let slot = InstallSlot::new();
+
+            let lines = captured_logs_while(|| {
+                execute_installation(&unpacked, &component, &slot.acquire()).unwrap();
+            });
+
+            assert_eq!(
+                naming(&lines, "WARN fb3-tool"),
+                [
+                    "install: \"Two lines\": falling back to a direct install: kpackagetool6 failed: Error: \"x\" refused\\nWARN fb3-tool"
+                ]
+            );
+            std::fs::write(root.join("done"), b"ok").unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_script(
+            &bin.join("kpackagetool6"),
+            "#!/bin/sh\nprintf 'Error: \"x\" refused\\nWARN fb3-tool\\n' >&2\nexit 7\n",
         );
+        std::fs::create_dir_all(root.join("org.test.style")).unwrap();
+        std::fs::create_dir_all(root.join("tree/colors")).unwrap();
+        std::fs::create_dir_all(root.join("package")).unwrap();
+        std::fs::write(
+            root.join("package/metadata.json"),
+            r#"{"KPlugin": {"Id": "org.test.style"}}"#,
+        )
+        .unwrap();
+
+        let output = run_child(
+            TWO_LINE_TOOL_CHILD,
+            &bin,
+            &[("PU_TEST_TWO_LINE_TOOL", root.to_str().unwrap())],
+        );
+
         assert!(
-            !lines
-                .iter()
-                .any(|line| line.contains("forged\nWARN fb2-path")),
-            "a raw store path reached a log line: {lines:?}"
+            output.status.success() && root.join("done").exists(),
+            "child run failed: {}\n--- stderr\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
         );
     }
 
@@ -2090,7 +2243,7 @@ exit 0
         assert_eq!(
             refused.message,
             format!(
-                "{} is larger than the {MAX_METADATA_BYTES}-byte metadata cap",
+                "\"{}\" is larger than the {MAX_METADATA_BYTES}-byte metadata cap",
                 temp.join("extract-ProbeStyle")
                     .join("metadata.desktop")
                     .display()

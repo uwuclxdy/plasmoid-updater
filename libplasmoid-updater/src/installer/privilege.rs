@@ -420,15 +420,10 @@ pub(crate) fn sudo_exchange(a: &Path, b: &Path) -> Result<bool, ComponentFailure
     Err(ComponentFailure::new(
         FailureKind::Install,
         if detail.is_empty() {
-            format!(
-                "sudo mv --exchange failed for {} ({})",
-                b.display(),
-                output.status
-            )
+            format!("sudo mv --exchange failed for {b:?} ({})", output.status)
         } else {
             format!(
-                "sudo mv --exchange failed for {} ({}): {detail}",
-                b.display(),
+                "sudo mv --exchange failed for {b:?} ({}): {detail}",
                 output.status
             )
         },
@@ -2412,7 +2407,7 @@ mod tests {
             std::fs::read_to_string(dir.path().join("result")).unwrap(),
             format!(
                 "error: failed to run sudo: No child processes (os error 10)|true\n\
-                 error: {}: No child processes (os error 10)|true",
+                 error: \"{}\": No child processes (os error 10)|true",
                 dir.path().join("tee-target").display()
             ),
             "a failed wait was not reported as possibly running"
@@ -3253,6 +3248,71 @@ mod tests {
             &bin,
             &[
                 ("PU_TEST_EXCHANGE_LINE", "1"),
+                ("PU_TEST_ROOT", root.to_str().unwrap()),
+            ],
+        );
+
+        assert!(
+            output.status.success() && root.join("done").exists(),
+            "child run failed: {}\n--- stderr\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    const EXCHANGE_FAILURE_CHILD: &str =
+        "installer::privilege::tests::a_failed_exchange_names_its_path_in_debug_form";
+
+    /// The fake `sudo` refuses twice, first with its own words and then with
+    /// none, and runs nothing.
+    #[test]
+    fn a_failed_exchange_names_its_path_in_debug_form() {
+        if std::env::var_os("PU_TEST_EXCHANGE_FAILURE").is_some() {
+            let root = PathBuf::from(std::env::var("PU_TEST_ROOT").unwrap());
+            let resolved = Command::new("sh")
+                .args(["-c", "command -v sudo"])
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&resolved.stdout).trim(),
+                root.join("bin/sudo").to_string_lossy(),
+                "a real sudo would run against a system path"
+            );
+            let b = root.join("forged\nERROR p-exchange");
+            let refusal = || sudo_exchange(&root.join("a"), &b).unwrap_err().message;
+
+            let spoken = refusal();
+            std::fs::write(root.join("silent"), b"").unwrap();
+            let silent = refusal();
+
+            let shown = format!("\"{}/forged\\nERROR p-exchange\"", root.display());
+            assert_eq!(
+                [spoken, silent],
+                [
+                    format!(
+                        "sudo mv --exchange failed for {shown} (exit status: 1): sudo: a password is required"
+                    ),
+                    format!("sudo mv --exchange failed for {shown} (exit status: 1)"),
+                ]
+            );
+            std::fs::write(root.join("done"), b"ok").unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        super::super::install::tests::write_script(
+            &bin.join("sudo"),
+            "#!/bin/sh\n[ -e \"$PU_TEST_ROOT/silent\" ] || printf 'sudo: a password is required\\n' >&2\nexit 1\n",
+        );
+
+        let output = super::super::install::tests::run_child(
+            EXCHANGE_FAILURE_CHILD,
+            &bin,
+            &[
+                ("PU_TEST_EXCHANGE_FAILURE", "1"),
                 ("PU_TEST_ROOT", root.to_str().unwrap()),
             ],
         );

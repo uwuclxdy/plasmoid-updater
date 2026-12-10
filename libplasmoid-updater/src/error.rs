@@ -101,6 +101,50 @@ pub enum Error {
     Restart(String),
 }
 
+impl Error {
+    /// This error's text for a message the crate builds around it: its
+    /// `Display` words, with a path in its debug form and a parse detail, which
+    /// can quote the text that did not parse, escaped by [`escaped_line`].
+    #[expect(
+        clippy::unnecessary_debug_formatting,
+        reason = "the path is quoted as data: Display prints a newline in it raw"
+    )]
+    pub(crate) fn quoted(&self) -> String {
+        match self {
+            Self::Io { path, source } => format!("{path:?}: {source}"),
+            Self::Parse { what, detail } => Self::Parse {
+                what,
+                detail: escaped_line(detail),
+            }
+            .to_string(),
+            Self::UnsupportedOs
+            | Self::NotKde
+            | Self::AlreadyRunning
+            | Self::MissingTool { .. }
+            | Self::Command { .. }
+            | Self::Network(_)
+            | Self::RateLimited
+            | Self::Api { .. }
+            | Self::Config(_)
+            | Self::Restart(_) => self.to_string(),
+        }
+    }
+}
+
+/// `text` on one line: every character the debug form of a string escapes is
+/// escaped the same way, except quotes and backslashes, because the text quotes
+/// its own values and a second escape would garble them.
+pub(crate) fn escaped_line(text: &str) -> String {
+    let mut line = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '"' | '\'' | '\\' => line.push(character),
+            _ => line.extend(character.escape_debug()),
+        }
+    }
+    line
+}
+
 /// Renders a failed command's exit status the way an error line names it: the
 /// code it exited with, or the signal that killed it. Shared with the
 /// installers that spawn external commands, so every site reads the same.
@@ -148,7 +192,58 @@ mod tests {
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::ExitStatus;
 
-    use super::{Error, stderr_line};
+    use super::{Error, escaped_line, stderr_line};
+
+    /// The message form quotes the path; the error printed as the run's own
+    /// keeps its `Display`.
+    #[test]
+    fn a_quoted_io_error_names_its_path_in_debug_form() {
+        let error = Error::Io {
+            path: "/r/forged\nERROR e-io".into(),
+            source: std::io::Error::from_raw_os_error(13),
+        };
+
+        assert_eq!(
+            error.quoted(),
+            "\"/r/forged\\nERROR e-io\": Permission denied (os error 13)"
+        );
+        assert_eq!(
+            error.to_string(),
+            "/r/forged\nERROR e-io: Permission denied (os error 13)"
+        );
+    }
+
+    /// A parse detail can quote the text that did not parse, so its line
+    /// breaks are escaped while the quotes it holds stay single.
+    #[test]
+    fn a_quoted_parse_error_keeps_its_detail_on_one_line() {
+        let error = Error::Parse {
+            what: "knewstuff registry",
+            detail: "\"/r/a\\nb\": unresolved entity reference &x\ny;".to_owned(),
+        };
+
+        assert_eq!(
+            error.quoted(),
+            "failed to parse knewstuff registry: \"/r/a\\nb\": unresolved entity reference &x\\ny;"
+        );
+    }
+
+    #[test]
+    fn a_quoted_error_with_no_path_reads_as_its_display() {
+        assert_eq!(
+            Error::Config("bad value".to_owned()).quoted(),
+            "configuration error: bad value"
+        );
+    }
+
+    #[test]
+    fn an_escaped_line_keeps_quotes_and_backslashes_and_escapes_the_rest() {
+        assert_eq!(
+            escaped_line("\"/a\\nb\" isn't é\r\n\t\u{1b}[31m\u{202e}"),
+            "\"/a\\nb\" isn't é\\r\\n\\t\\u{1b}[31m\\u{202e}"
+        );
+        assert_eq!(escaped_line(""), "");
+    }
 
     #[test]
     fn stderr_renders_as_one_line_of_its_trimmed_non_blank_lines() {

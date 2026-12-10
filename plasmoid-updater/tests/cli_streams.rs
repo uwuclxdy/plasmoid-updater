@@ -560,7 +560,7 @@ fn a_failed_install_is_reported_by_the_reporter_and_the_table_only() {
         &["--skip-plasma-detection", "update", "-y"],
     );
     assert_eq!(run.code, 1, "{run}");
-    let error_text = format!("checksum mismatch: expected {UNMATCHABLE_MD5}");
+    let error_text = format!("checksum mismatch: expected \"{UNMATCHABLE_MD5}\"");
     assert_eq!(
         run.stderr.matches(&error_text).count(),
         2,

@@ -952,7 +952,7 @@ fn a_failed_exchange_restores_the_directory_and_leaves_no_record() {
         fails_with(
             child,
             FailureKind::Install,
-            &format!("{}: Input/output error (os error 5)", dir.display()),
+            &format!("\"{}\": Input/output error (os error 5)", dir.display()),
         );
         return;
     }
@@ -2127,7 +2127,7 @@ fn a_failed_repair_restores_the_nested_tree_from_its_backup() {
         fails_with(
             child,
             FailureKind::Install,
-            &format!("{}: Input/output error (os error 5)", dir.display()),
+            &format!("\"{}\": Input/output error (os error 5)", dir.display()),
         );
         return;
     }

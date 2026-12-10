@@ -316,18 +316,43 @@ fn report_outcome(
 }
 
 fn unverified_message(outcome: &InstallOutcome) -> String {
-    let actual = outcome.actual_version.as_deref().unwrap_or("(unreadable)");
-    format!(
-        "installed, but expected version {}, found {}",
-        outcome.expected_version, actual
-    )
+    let expected = &outcome.expected_version;
+    match &outcome.actual_version {
+        Some(actual) => format!("installed, but expected version {expected:?}, found {actual:?}"),
+        None => format!("installed, but expected version {expected:?}, found (unreadable)"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::testutil::logs::captured_logs_while;
 
-    use super::{ExcludeMatcher, InvalidPattern, compile_exclude_patterns};
+    use super::{
+        ExcludeMatcher, InstallOutcome, InvalidPattern, compile_exclude_patterns,
+        unverified_message,
+    };
+
+    /// Both versions are text the store or the package supplies; the stand-in
+    /// for a version that could not be read stays bare.
+    #[test]
+    fn an_unverified_message_prints_its_versions_in_debug_form() {
+        let messages = [Some("1.0\nERROR u-found"), Some(""), None].map(|actual| {
+            unverified_message(&InstallOutcome {
+                verified: false,
+                expected_version: "2.0\nERROR u-expected".to_string(),
+                actual_version: actual.map(str::to_string),
+            })
+        });
+
+        assert_eq!(
+            messages,
+            [
+                "installed, but expected version \"2.0\\nERROR u-expected\", found \"1.0\\nERROR u-found\"",
+                "installed, but expected version \"2.0\\nERROR u-expected\", found \"\"",
+                "installed, but expected version \"2.0\\nERROR u-expected\", found (unreadable)",
+            ]
+        );
+    }
 
     #[test]
     fn a_failed_install_line_escapes_the_component_name() {

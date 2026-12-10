@@ -1270,7 +1270,8 @@ fn the_failure_table_wraps_the_error_inside_its_column() {
         }
     }
     assert!(
-        message.starts_with("checksum mismatch: expected 00000000000000000000000000000000, got "),
+        message
+            .starts_with("checksum mismatch: expected \"00000000000000000000000000000000\", got "),
         "the wrapped message lost text: {screen:#?}"
     );
 }

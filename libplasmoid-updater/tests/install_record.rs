@@ -502,7 +502,7 @@ fn row8(dest: &Path, backup: &Path, record: &Path) -> String {
 fn row9_parts(record: &Path) -> (String, &'static str) {
     (
         format!(
-            "interrupted install, its install record {} is kept because ",
+            "interrupted install, its install record \"{}\" is kept because ",
             record.display()
         ),
         "; check the component, then delete that record to update it",
@@ -720,7 +720,7 @@ fn a_failed_repair_keeps_its_record_and_the_next_run_restores_before_installing(
                 let record = record_of(&scheme);
                 let parts = (
                     format!(
-                        "an interrupted install may have left it half-written, and restoring its backup {} failed (",
+                        "an interrupted install may have left it half-written, and restoring its backup \"{}\" failed (",
                         backup.display()
                     ),
                     "",
@@ -728,7 +728,7 @@ fn a_failed_repair_keeps_its_record_and_the_next_run_restores_before_installing(
                 assert!(
                     has_parts(&result.failed[0].message, &parts)
                         && result.failed[0].message.ends_with(&format!(
-                            "); its install record {} stays so the next run tries again",
+                            "); its install record \"{}\" stays so the next run tries again",
                             record.display()
                         )),
                     "{}",
@@ -1107,7 +1107,7 @@ fn a_record_naming_a_backup_outside_this_base_is_kept() {
                 assert_eq!(result.failed[0].kind, FailureKind::Install);
                 let parts = (
                     format!(
-                        "not updating it: the install record {} an interrupted install left is kept because ",
+                        "not updating it: the install record \"{}\" an interrupted install left is kept because ",
                         record.display()
                     ),
                     "; check the component, then delete that record to update it",
@@ -1178,7 +1178,7 @@ fn an_unreadable_record_is_kept() {
                 assert_eq!(
                     result.failed[0].message,
                     format!(
-                        "not updating it: the install record {} an interrupted install left is kept because it cannot be read (Permission denied (os error 13)); check the component, then delete that record to update it",
+                        "not updating it: the install record \"{}\" an interrupted install left is kept because it cannot be read (Permission denied (os error 13)); check the component, then delete that record to update it",
                         record.display()
                     )
                 );
@@ -1277,7 +1277,7 @@ fn a_site_listed_without_the_record_holds_none_though_nothing_there_opens() {
         let record = record_of(&scheme);
         let result = child_call(&child).update();
         let row4 = format!(
-            "not updating it: the install record {} an interrupted install left is kept because ",
+            "not updating it: the install record \"{}\" an interrupted install left is kept because ",
             record.display()
         );
         assert!(
@@ -1291,7 +1291,7 @@ fn a_site_listed_without_the_record_holds_none_though_nothing_there_opens() {
         assert_eq!(result.failed[0].kind, FailureKind::Install);
         assert_eq!(
             result.failed[0].message,
-            format!("{}: Permission denied (os error 13)", scheme.display()),
+            format!("\"{}\": Permission denied (os error 13)", scheme.display()),
             "the install did not go on to back up the component"
         );
         assert_eq!(warnings(), Vec::<String>::new());
@@ -1378,7 +1378,7 @@ fn an_unopenable_record_in_an_unlistable_site_names_the_listing_error() {
         assert_eq!(
             result.failed[0].message,
             format!(
-                "not updating it: an interrupted install may have left the install record {}, but its directory cannot be read ({error}); make that directory readable, then update again",
+                "not updating it: an interrupted install may have left the install record \"{}\", but its directory cannot be read ({error}); make that directory readable, then update again",
                 record.display()
             )
         );
@@ -2003,7 +2003,7 @@ fn a_check_that_could_not_read_a_registry_spares_a_later_installs_retention() {
         assert_eq!(
             unread,
             [unread_registry_line(&format!(
-                "{}: {error}",
+                "\"{}\": {error}",
                 registry.display()
             ))]
         );
@@ -2103,7 +2103,7 @@ fn an_unparseable_registry_keeps_the_backup_a_record_beside_its_component_names(
                 .filter(|line| line.starts_with(opening))
                 .collect();
             let head = format!(
-                "{opening}failed to parse knewstuff registry: {}: ",
+                "{opening}failed to parse knewstuff registry: \"{}\": ",
                 registry.display()
             );
             assert_one_line(&unread, &(head, closing));
@@ -2178,7 +2178,7 @@ fn an_unreadable_registry_is_reported_and_retention_spares_every_backup() {
         // The error the registry read fails with is measured here, so the
         // assertion does not carry a locale's translation of it.
         let error = std::fs::read(&registry).expect_err("the registry stayed readable");
-        let named = format!("{}: {error}", registry.display());
+        let named = format!("\"{}\": {error}", registry.display());
         // The record scan's line comes from the repair; the check's store-id
         // lookup reads the same file and keeps quiet about it.
         assert_eq!(warnings(), [unread_registry_line(&named)]);
@@ -2665,7 +2665,7 @@ fn a_record_that_cannot_be_removed_after_the_install_refuses_it() {
         assert_eq!(
             result.failed[0].message,
             format!(
-                "updated, but its install record {} could not be removed ({error}), so the KNewStuff registry was not updated; delete that record by hand, or the next update that can read and write its directory first puts the old version back from its backup",
+                "updated, but its install record \"{}\" could not be removed ({error}), so the KNewStuff registry was not updated; delete that record by hand, or the next update that can read and write its directory first puts the old version back from its backup",
                 record.display()
             )
         );
@@ -2761,4 +2761,136 @@ fn a_record_the_walk_cannot_see_is_still_settled_before_the_install() {
 
     assert!(!record.exists(), "the record the walk could not see stayed");
     assert_content(&elsewhere, NEW_CONTENT);
+}
+
+/// The sandbox's data directory moved to one whose name holds a newline.
+fn forge_data_home(sandbox: &Sandbox, name: &str) -> PathBuf {
+    let forged = root(sandbox).join(name);
+    std::fs::rename(sandbox.data_home(), &forged).unwrap();
+    forged
+}
+
+/// The install lands, then the registry's directory cannot be created: the
+/// failure names it in debug form, on one line.
+#[test]
+fn a_registry_that_cannot_be_written_is_named_in_debug_form() {
+    const TEST: &str = "a_registry_that_cannot_be_written_is_named_in_debug_form";
+    if nix::unistd::Uid::effective().is_root() {
+        eprintln!("skipped: root writes into a mode-0555 directory");
+        return;
+    }
+    if let Some(child) = common::child() {
+        let root = PathBuf::from(std::env::var("PU_RECORD_ROOT").unwrap());
+        let result = child_call(&child).update();
+        assert_eq!(result.failed.len(), 1, "{result:?}");
+        assert_eq!(result.failed[0].kind, FailureKind::Registry);
+        assert_eq!(
+            result.failed[0].message,
+            format!(
+                "installed, but the KNewStuff registry could not be updated: \"{}/forged\\nERROR q-registry/knewstuff3\": Permission denied (os error 13)",
+                root.display()
+            )
+        );
+        child.done();
+        return;
+    }
+    let sandbox = Sandbox::new();
+    install_old_comic(&sandbox);
+    let knewstuff = sandbox.data_home().join("knewstuff3");
+    std::fs::remove_file(knewstuff.join("comic.knsregistry")).unwrap();
+    std::fs::remove_dir(&knewstuff).unwrap();
+    let data = forge_data_home(&sandbox, "forged\nERROR q-registry");
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let store = comic_store();
+    let root = root(&sandbox);
+    let env = [
+        ("PU_RECORD_ROOT", root.as_os_str()),
+        ("XDG_DATA_HOME", data.as_os_str()),
+    ];
+    run_checking(&sandbox, TEST, store.url(), "update", &env, None, || {
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+    });
+}
+
+/// A registry that does not parse is named in debug form by the record scan's
+/// line, and the registry's own text that did not parse stays on that line and
+/// on the failure's.
+#[test]
+fn a_registry_that_does_not_parse_splits_neither_the_warning_nor_the_failure() {
+    const TEST: &str = "a_registry_that_does_not_parse_splits_neither_the_warning_nor_the_failure";
+    if let Some(child) = common::child() {
+        let root = PathBuf::from(std::env::var("PU_RECORD_ROOT").unwrap());
+        let result = child_call(&child).update();
+        assert_eq!(result.failed.len(), 1, "{result:?}");
+        assert_eq!(result.failed[0].kind, FailureKind::Registry);
+        assert_eq!(
+            result.failed[0].message,
+            "installed, but the KNewStuff registry could not be updated: failed to parse knewstuff registry: unresolved entity reference &forged\\nERROR q-entity;"
+        );
+        let unread: Vec<String> = warnings()
+            .into_iter()
+            .filter(|line| line.starts_with("cannot read a KNewStuff registry ("))
+            .collect();
+        assert_eq!(
+            unread,
+            [unread_registry_line(&format!(
+                "failed to parse knewstuff registry: \"{}/forged\\nWARN q-parse/knewstuff3/comic.knsregistry\": unresolved entity reference &forged\\nERROR q-entity;",
+                root.display()
+            ))]
+        );
+        child.done();
+        return;
+    }
+    let sandbox = Sandbox::new();
+    install_old_comic(&sandbox);
+    std::fs::write(
+        sandbox.data_home().join("knewstuff3/comic.knsregistry"),
+        "<hotnewstuffregistry>\n<stuff>\n<installedfile>&forged\nERROR q-entity;</installedfile>\n</stuff>\n</hotnewstuffregistry>\n",
+    )
+    .unwrap();
+    let data = forge_data_home(&sandbox, "forged\nWARN q-parse");
+    let store = comic_store();
+    let root = root(&sandbox);
+    let env = [
+        ("PU_RECORD_ROOT", root.as_os_str()),
+        ("XDG_DATA_HOME", data.as_os_str()),
+    ];
+    run(&sandbox, TEST, store.url(), "update", &env);
+}
+
+/// A temp directory that cannot be used is named in debug form.
+#[test]
+fn a_temp_directory_that_is_missing_is_named_in_debug_form() {
+    const TEST: &str = "a_temp_directory_that_is_missing_is_named_in_debug_form";
+    if let Some(child) = common::child() {
+        let root = PathBuf::from(std::env::var("PU_RECORD_ROOT").unwrap());
+        let result = child_call(&child).update();
+        assert_eq!(result.failed.len(), 1, "{result:?}");
+        let message = &result.failed[0].message;
+        let shown = format!("{}/forged\\nERROR q-tmp", root.display());
+        // The directory the run would have created ends in six random
+        // characters.
+        let head = format!(
+            "\"{shown}\": No such file or directory (os error 2) at path \"{shown}/plasmoid-updater-"
+        );
+        assert!(
+            message.strip_prefix(&head).is_some_and(|rest| {
+                rest.strip_suffix('"')
+                    .is_some_and(|random| random.chars().all(char::is_alphanumeric))
+            }),
+            "{message}"
+        );
+        child.done();
+        return;
+    }
+    let sandbox = Sandbox::new();
+    sandbox.install_old_scheme();
+    let store = FakeStore::start(Listing::default());
+    let root = root(&sandbox);
+    let tmp = root.join("forged\nERROR q-tmp");
+    let env = [
+        ("PU_RECORD_ROOT", root.as_os_str()),
+        ("TMPDIR", tmp.as_os_str()),
+    ];
+    run(&sandbox, TEST, store.url(), "update", &env);
 }

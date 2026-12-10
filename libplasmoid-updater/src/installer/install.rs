@@ -158,6 +158,10 @@ pub(crate) fn metadata_size_ok(path: &Path) -> bool {
 }
 
 /// Reads a metadata file the installer owns, refusing one past the cap.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the metadata path is store-controlled: Display prints a newline in it raw"
+)]
 fn read_metadata_text(path: &Path) -> Result<String, ComponentFailure> {
     let size = path
         .symlink_metadata()
@@ -165,8 +169,7 @@ fn read_metadata_text(path: &Path) -> Result<String, ComponentFailure> {
         .len();
     if size > MAX_METADATA_BYTES {
         return Err(install_failure(format!(
-            "{} is larger than the {MAX_METADATA_BYTES}-byte metadata cap",
-            path.display()
+            "{path:?} is larger than the {MAX_METADATA_BYTES}-byte metadata cap"
         )));
     }
     fs::read_to_string(path).map_err(|e| ComponentFailure::io(FailureKind::Install, path, e))
@@ -549,6 +552,10 @@ pub(super) fn find_package_dir(extract_dir: &Path) -> Option<PathBuf> {
 }
 
 /// Patches a `metadata.json` file to update the version and KPackageStructure fields.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the metadata path is store-controlled: Display prints a newline in it raw"
+)]
 pub(super) fn patch_metadata(
     metadata_path: &Path,
     component_type: ComponentType,
@@ -556,22 +563,16 @@ pub(super) fn patch_metadata(
 ) -> Result<(), ComponentFailure> {
     if !is_regular_file(metadata_path) {
         return Err(install_failure(format!(
-            "{} is not a regular file",
-            metadata_path.display()
+            "{metadata_path:?} is not a regular file"
         )));
     }
     let content = read_metadata_text(metadata_path)?;
-    let mut json: serde_json::Value = serde_json::from_str(strip_bom(&content)).map_err(|e| {
-        ComponentFailure::new(
-            FailureKind::Install,
-            format!("failed to parse {}: {e}", metadata_path.display()),
-        )
-    })?;
+    let mut json: serde_json::Value = serde_json::from_str(strip_bom(&content))
+        .map_err(|e| install_failure(format!("failed to parse {metadata_path:?}: {e}")))?;
 
     let Some(object) = json.as_object_mut() else {
         return Err(install_failure(format!(
-            "{} is not a JSON object",
-            metadata_path.display()
+            "{metadata_path:?} is not a JSON object"
         )));
     };
 
@@ -592,24 +593,12 @@ pub(super) fn patch_metadata(
                     serde_json::Value::String(new_version.to_string()),
                 );
             }
-            #[expect(
-                clippy::unnecessary_debug_formatting,
-                reason = "the path is store-controlled: Display prints a newline in it raw"
-            )]
-            None => log::warn!(
-                target: "patch",
-                "{:?}: KPlugin is not an object",
-                metadata_path.as_os_str()
-            ),
+            None => log::warn!(target: "patch", "{metadata_path:?}: KPlugin is not an object"),
         }
     }
 
-    let patched = serde_json::to_string_pretty(&json).map_err(|e| {
-        ComponentFailure::new(
-            FailureKind::Install,
-            format!("failed to serialize {}: {e}", metadata_path.display()),
-        )
-    })?;
+    let patched = serde_json::to_string_pretty(&json)
+        .map_err(|e| install_failure(format!("failed to serialize {metadata_path:?}: {e}")))?;
     privilege::write_file(metadata_path, patched.as_bytes())?;
 
     Ok(())
@@ -626,8 +615,7 @@ pub(super) fn patch_metadata_desktop(
 ) -> Result<(), ComponentFailure> {
     if !is_regular_file(metadata_path) {
         return Err(install_failure(format!(
-            "{} is not a regular file",
-            metadata_path.display()
+            "{metadata_path:?} is not a regular file"
         )));
     }
     let content = read_metadata_text(metadata_path)?;
@@ -748,15 +736,16 @@ fn kpackagetool_plugin_id(package_dir: &Path) -> Option<String> {
 /// the link target names, and opening a FIFO waits for a writer that may never
 /// come while the run holds the update lock. Both are refused before anything
 /// reads or copies the package.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the metadata path is store-controlled: Display prints a newline in it raw"
+)]
 pub(super) fn verify_package_metadata(package_dir: &Path) -> Result<(), ComponentFailure> {
     for name in ["metadata.json", "metadata.desktop"] {
         let path = package_dir.join(name);
         match path.symlink_metadata() {
             Ok(metadata) if !metadata.file_type().is_file() => {
-                return Err(install_failure(format!(
-                    "{} is not a regular file",
-                    path.display()
-                )));
+                return Err(install_failure(format!("{path:?} is not a regular file")));
             }
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -794,6 +783,10 @@ pub(super) fn verify_extracted_package(extract_dir: &Path) -> Result<(), Compone
 ///
 /// The walk keeps its own stack, so a deep tree cannot overflow the stack, and
 /// extraction has already bounded the number of entries.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the paths are store-controlled: Display prints a newline in them raw"
+)]
 pub(super) fn verify_package_tree(
     root: &Path,
     component_type: ComponentType,
@@ -820,28 +813,22 @@ pub(super) fn verify_package_tree(
                     .map_err(|e| ComponentFailure::io(FailureKind::Install, &path, e))?;
                 if target.is_absolute() {
                     return Err(install_failure(format!(
-                        "{} is an absolute symlink, which the install would follow",
-                        path.display()
+                        "{path:?} is an absolute symlink, which the install would follow"
                     )));
                 }
                 if !link_target_stays_inside(&dir, &target, root) {
                     return Err(install_failure(format!(
-                        "{} points outside the package root: {}",
-                        path.display(),
-                        target.display()
+                        "{path:?} points outside the package root: {target:?}"
                     )));
                 }
                 let resolved = fs::canonicalize(&path).map_err(|e| {
                     install_failure(format!(
-                        "{} points at a target that cannot be resolved: {e}",
-                        path.display()
+                        "{path:?} points at a target that cannot be resolved: {e}"
                     ))
                 })?;
                 if !resolved.starts_with(&canonical_root) {
                     return Err(install_failure(format!(
-                        "{} points outside the package root: {}",
-                        path.display(),
-                        target.display()
+                        "{path:?} points outside the package root: {target:?}"
                     )));
                 }
                 if refuses_directory_links && resolved.is_dir() && directory_link.is_none() {
@@ -851,17 +838,14 @@ pub(super) fn verify_package_tree(
                 pending.push(path);
             } else if !file_type.is_file() {
                 return Err(install_failure(format!(
-                    "{} is not a regular file, directory or symlink",
-                    path.display()
+                    "{path:?} is not a regular file, directory or symlink"
                 )));
             }
         }
     }
     if let Some((link, resolved)) = directory_link {
         return Err(install_failure(format!(
-            "{} resolves to the directory {}, which kpackagetool6 copies recursively",
-            link.display(),
-            resolved.display()
+            "{link:?} resolves to the directory {resolved:?}, which kpackagetool6 copies recursively"
         )));
     }
     Ok(())
@@ -1424,9 +1408,9 @@ pub(super) fn prepare_package(
     {
         log::warn!(
             target: "patch",
-            "failed to patch metadata.desktop for {:?}: {:?}",
+            "failed to patch metadata.desktop for {:?}: {}",
             component.name,
-            e.message
+            e.message_line()
         );
     }
 
@@ -2025,8 +2009,6 @@ pub(in crate::installer) mod tests {
     use super::*;
     use crate::testutil::logs::{capture_logs, captured_logs, captured_logs_while, naming};
 
-    /// The failure text names the path raw (`ComponentFailure::io`), so the
-    /// line still breaks there; the path the line itself prints is escaped.
     #[test]
     fn a_dead_copy_that_cannot_be_removed_line_escapes_its_path() {
         if privilege::is_root() {
@@ -2040,17 +2022,11 @@ pub(in crate::installer) mod tests {
         let lines = captured_logs_while(|| remove_dead_copy(&blocked.join("x"), "install"));
 
         std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let prefix = format!(
-            "install: failed to remove \"{}/forged\\nWARN i-dead/x\": ",
-            dir.path().display()
+        let root = dir.path().display();
+        let expected = format!(
+            "install: failed to remove \"{root}/forged\\nWARN i-dead/x\": \"{root}/forged\\nWARN i-dead/x\": Permission denied (os error 13)"
         );
-        let named = naming(&lines, "WARN i-dead");
-        assert!(
-            named.len() == 1
-                && named[0].starts_with(&prefix)
-                && named[0].ends_with(": Permission denied (os error 13)"),
-            "{lines:?}"
-        );
+        assert_eq!(naming(&lines, "WARN i-dead"), [&expected]);
     }
 
     #[test]
@@ -2063,13 +2039,11 @@ pub(in crate::installer) mod tests {
 
         let root = dir.path().display();
         let expected = format!(
-            "install: failed to move \"{root}/.forged\\nERROR i-put-back\" back to \"{root}/dest\": {root}/dest: No such file or directory (os error 2)"
+            "install: failed to move \"{root}/.forged\\nERROR i-put-back\" back to \"{root}/dest\": \"{root}/dest\": No such file or directory (os error 2)"
         );
         assert_eq!(naming(&lines, "ERROR i-put-back"), [&expected]);
     }
 
-    /// The failure text names the destination raw (`ComponentFailure::io`),
-    /// so the line still breaks there.
     #[test]
     fn a_sibling_the_recovery_cannot_settle_line_escapes_its_path() {
         if privilege::is_root() {
@@ -2084,17 +2058,11 @@ pub(in crate::installer) mod tests {
         let lines = captured_logs_while(|| recover_in_dir(&types));
 
         std::fs::set_permissions(&types, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let prefix = format!(
-            "recover: failed to restore \"{}/forged\\nWARN i-recover\": ",
-            types.display()
+        let types = types.display();
+        let expected = format!(
+            "recover: failed to restore \"{types}/forged\\nWARN i-recover\": \"{types}/forged\\nWARN i-recover\": Permission denied (os error 13)"
         );
-        let named = naming(&lines, "WARN i-recover");
-        assert!(
-            named.len() == 1
-                && named[0].starts_with(&prefix)
-                && named[0].ends_with(": Permission denied (os error 13)"),
-            "{lines:?}"
-        );
+        assert_eq!(naming(&lines, "WARN i-recover"), [&expected]);
     }
 
     #[test]
@@ -3155,6 +3123,121 @@ exit 0
         );
     }
 
+    /// Every refusal of a metadata file prints its path in debug form, so a
+    /// store-controlled package directory name cannot split the message.
+    #[test]
+    fn the_metadata_refusals_quote_the_metadata_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("forged\nERROR i-metadata");
+        std::fs::create_dir_all(&package).unwrap();
+        let json = package.join("metadata.json");
+        let desktop = package.join("metadata.desktop");
+        let patched = || patch_metadata(&json, ComponentType::PlasmaWidget, "2.0");
+        let patched_as = |content: &str| {
+            std::fs::write(&json, content).unwrap();
+            patched()
+        };
+
+        let refusals = [
+            patched(),
+            patch_metadata_desktop(&desktop, "2.0"),
+            patched_as(&" ".repeat(1024 * 1024 + 1)),
+            patched_as("{"),
+            patched_as("[]"),
+            {
+                std::fs::create_dir_all(&desktop).unwrap();
+                verify_package_metadata(&package)
+            },
+        ]
+        .map(|refused| refused.unwrap_err().message);
+
+        let shown = format!("{}/forged\\nERROR i-metadata", dir.path().display());
+        assert_eq!(
+            refusals,
+            [
+                format!("\"{shown}/metadata.json\" is not a regular file"),
+                format!("\"{shown}/metadata.desktop\" is not a regular file"),
+                format!("\"{shown}/metadata.json\" is larger than the 1048576-byte metadata cap"),
+                format!(
+                    "failed to parse \"{shown}/metadata.json\": EOF while parsing an object at line 1 column 1"
+                ),
+                format!("\"{shown}/metadata.json\" is not a JSON object"),
+                format!("\"{shown}/metadata.desktop\" is not a regular file"),
+            ]
+        );
+    }
+
+    /// Every refusal of a package tree prints the entry's path, and the link
+    /// target or resolved path beside it, in debug form.
+    #[test]
+    fn the_package_tree_refusals_quote_their_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("outside\nERROR i-target")).unwrap();
+        let refusal = |name: &str, component_type: ComponentType, build: &dyn Fn(&Path)| {
+            let package = root.join(format!("{name}\nERROR i-tree"));
+            std::fs::create_dir_all(&package).unwrap();
+            build(&package);
+            verify_package_tree(&package, component_type)
+                .unwrap_err()
+                .message
+        };
+        let link = |target: &'static str| {
+            move |package: &Path| {
+                std::os::unix::fs::symlink(target, package.join("link")).unwrap();
+            }
+        };
+
+        let refusals = [
+            refusal("absolute", ComponentType::IconTheme, &link("/etc")),
+            refusal(
+                "leaves",
+                ComponentType::IconTheme,
+                &link("../outside\nERROR i-target"),
+            ),
+            refusal("dangles", ComponentType::IconTheme, &link("missing")),
+            // `here` is the root itself, so `here/..` leaves it on disk while
+            // the link's text stays inside.
+            refusal("resolves", ComponentType::IconTheme, &|package| {
+                std::os::unix::fs::symlink(".", package.join("here")).unwrap();
+                std::os::unix::fs::symlink("here/../outside\nERROR i-target", package.join("link"))
+                    .unwrap();
+            }),
+            refusal("fifo", ComponentType::IconTheme, &|package| {
+                mkfifo(&package.join("pipe"));
+            }),
+            refusal("directory", ComponentType::PlasmaWidget, &|package| {
+                std::fs::create_dir_all(package.join("sub")).unwrap();
+                std::os::unix::fs::symlink("sub", package.join("link")).unwrap();
+            }),
+        ];
+
+        let shown = root.display();
+        assert_eq!(
+            refusals,
+            [
+                format!(
+                    "\"{shown}/absolute\\nERROR i-tree/link\" is an absolute symlink, which the install would follow"
+                ),
+                format!(
+                    "\"{shown}/leaves\\nERROR i-tree/link\" points outside the package root: \"../outside\\nERROR i-target\""
+                ),
+                format!(
+                    "\"{shown}/dangles\\nERROR i-tree/link\" points at a target that cannot be resolved: No such file or directory (os error 2)"
+                ),
+                format!(
+                    "\"{shown}/resolves\\nERROR i-tree/link\" points outside the package root: \"here/../outside\\nERROR i-target\""
+                ),
+                format!(
+                    "\"{shown}/fifo\\nERROR i-tree/pipe\" is not a regular file, directory or symlink"
+                ),
+                format!(
+                    "\"{shown}/directory\\nERROR i-tree/link\" resolves to the directory \"{shown}/directory\\nERROR i-tree/sub\", which kpackagetool6 copies recursively"
+                ),
+            ]
+        );
+    }
+
     #[test]
     fn a_symlinked_package_metadata_json_is_refused() {
         let package = tempfile::tempdir().unwrap();
@@ -4043,7 +4126,7 @@ exit 0
     /// backup path in the form the line prints it.
     fn kept_pipes_line(tool: &str, backup: &Path) -> String {
         format!(
-            "install failed ({tool} exited but kept its output pipes open), and a process it started may still be running; the backup was kept at {}",
+            "install failed ({tool} exited but kept its output pipes open), and a process it started may still be running; the backup was kept at \"{}\"",
             backup.display()
         )
     }
@@ -4408,7 +4491,7 @@ exit 0
             assert_eq!(
                 refusal.message,
                 format!(
-                    "install failed (kpackagetool6 timed out after 0 s), and the tool that failed it may still be running; the backup was kept at {}",
+                    "install failed (kpackagetool6 timed out after 0 s), and the tool that failed it may still be running; the backup was kept at \"{}\"",
                     backup.display()
                 )
             );
@@ -5519,7 +5602,7 @@ exec sleep 30
         assert_eq!(
             refusal.message,
             format!(
-                "{} is larger than the {MAX_METADATA_BYTES}-byte metadata cap",
+                "\"{}\" is larger than the {MAX_METADATA_BYTES}-byte metadata cap",
                 package.join("metadata.desktop").display()
             )
         );
@@ -5703,7 +5786,7 @@ exec sleep 30
         assert_eq!(
             refusal.message,
             format!(
-                "{}/extract/org.test.widget/metadata.json is larger than the 1048576-byte metadata cap",
+                "\"{}/extract/org.test.widget/metadata.json\" is larger than the 1048576-byte metadata cap",
                 dir.path().display()
             )
         );
@@ -5728,22 +5811,15 @@ exec sleep 30
             )
         };
         let expected = format!(
-            "failed to patch metadata.desktop for {:?}: {:?}",
-            component.name,
-            format!(
-                "{} is larger than the {MAX_METADATA_BYTES}-byte metadata cap",
-                desktop.display()
-            ),
+            "patch: failed to patch metadata.desktop for \"Forged patch\\nWARN patch-name\": \"{}/forged\\nWARN patch-pkg/metadata.desktop\" is larger than the 1048576-byte metadata cap",
+            extract.display()
         );
 
         let lines = captured_logs_while(|| {
             drop(prepare_package(&extract, &component, "2.0"));
         });
 
-        assert!(
-            lines.iter().any(|line| line.contains(&expected)),
-            "the patch warning did not repr the store text: {lines:?}"
-        );
+        assert_eq!(naming(&lines, "WARN patch-name"), [&expected]);
     }
 
     /// The direct-name-mismatch install line reprs the component name, so a
@@ -5805,7 +5881,7 @@ exec sleep 30
         assert_eq!(
             refusal.message,
             format!(
-                "{} is larger than the {MAX_METADATA_BYTES}-byte metadata cap",
+                "\"{}\" is larger than the {MAX_METADATA_BYTES}-byte metadata cap",
                 package.join("metadata.json").display()
             )
         );
@@ -5835,7 +5911,7 @@ exec sleep 30
         assert_eq!(
             refusal.message,
             format!(
-                "{} is larger than the {MAX_METADATA_BYTES}-byte metadata cap",
+                "\"{}\" is larger than the {MAX_METADATA_BYTES}-byte metadata cap",
                 package.join("metadata.desktop").display()
             )
         );
@@ -5864,7 +5940,7 @@ exec sleep 30
         assert_eq!(
             refusal.message,
             format!(
-                "{} is larger than the {MAX_METADATA_BYTES}-byte metadata cap",
+                "\"{}\" is larger than the {MAX_METADATA_BYTES}-byte metadata cap",
                 package.join("metadata.json").display()
             )
         );
@@ -5890,7 +5966,7 @@ exec sleep 30
         let refusal = verify_package_plugin_id(extract.path(), &component).unwrap_err();
 
         let expected = format!(
-            "{}: {}",
+            "\"{}\": {}",
             desktop.display(),
             std::fs::read_to_string(&desktop).unwrap_err()
         );
@@ -5924,7 +6000,7 @@ exec sleep 30
 
         assert_eq!(refusal.kind, FailureKind::Install);
         let expected = format!(
-            "{}: {}",
+            "\"{}\": {}",
             desktop.display(),
             std::fs::read_to_string(&desktop).unwrap_err()
         );

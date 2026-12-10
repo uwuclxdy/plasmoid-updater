@@ -12,7 +12,7 @@ pub(crate) use utils::{extract_date_from_iso, normalize_path};
 
 use std::{
     collections::{HashMap, HashSet},
-    fs,
+    fmt, fs,
     io::Write as _,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -399,7 +399,7 @@ fn registered_in(
         let install_dirs = registry_type(registry)
             .map(|component_type| install_dirs(component_type, roots))
             .unwrap_or_default();
-        match read_registry_file(registry) {
+        match read_registry(registry) {
             Ok(entries) => {
                 for entry in entries {
                     let Some(neighbour) = record_neighbour(&entry.installed_path, &install_dirs)
@@ -412,11 +412,22 @@ fn registered_in(
             Err(Error::Io { source, .. }) if crate::paths::absence(&source).is_some() => {}
             Err(error) => unread.push(UnreadRegistry::File {
                 path: registry.clone(),
-                error: error.to_string(),
+                error: unread_file_reason(registry, error),
             }),
         }
     }
     Registered { paths, unread }
+}
+
+/// Why `registry` could not be read, as the record scan's file line prints it
+/// inside that line's own parentheses: the error's words, naming the file in
+/// its debug form.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the registry path is quoted as data: Display prints a newline in it raw"
+)]
+fn unread_file_reason(registry: &Path, error: Error) -> String {
+    name_parse_error(error, format_args!("{registry:?}")).quoted()
 }
 
 /// The component type whose registry `registry` is, by its file name.
@@ -608,17 +619,29 @@ fn trusted_registries(
 
 /// Reads a registry file's entries, naming the file when its XML does not parse.
 fn read_registry_file(path: &Path) -> Result<Vec<RegistryEntry>> {
+    read_registry(path).map_err(|error| name_parse_error(error, format_args!("{}", path.display())))
+}
+
+/// Reads a registry file's entries; a parse error names no file, so the caller
+/// that reports it does.
+fn read_registry(path: &Path) -> Result<Vec<RegistryEntry>> {
     let content = fs::read_to_string(path).map_err(|e| Error::Io {
         path: path.to_path_buf(),
         source: e,
     })?;
-    xml::parse_registry_entries(&content).map_err(|e| match e {
+    xml::parse_registry_entries(&content)
+}
+
+/// `error`, its detail opening with `file` when it is a parse error; any other
+/// error names its file already.
+fn name_parse_error(error: Error, file: fmt::Arguments<'_>) -> Error {
+    match error {
         Error::Parse { what, detail } => Error::Parse {
             what,
-            detail: format!("{}: {detail}", path.display()),
+            detail: format!("{file}: {detail}"),
         },
         other => other,
-    })
+    }
 }
 
 /// Loads registry entries into a map keyed by directory name.
@@ -2810,11 +2833,57 @@ mod tests {
             registered.unread,
             [UnreadRegistry::File {
                 error: format!(
-                    "failed to parse knewstuff registry: {}: missing <hotnewstuffregistry> root element",
+                    "failed to parse knewstuff registry: \"{}\": missing <hotnewstuffregistry> root element",
                     registry.display()
                 ),
                 path: registry,
             }]
+        );
+    }
+
+    /// Each way a registry file cannot be read names it in debug form, and text
+    /// the file holds that did not parse keeps to the reason's one line.
+    #[test]
+    fn an_unread_registrys_reason_is_one_line_quoting_the_file() {
+        if privilege::is_root() {
+            eprintln!("skipped: root reads a mode-0000 file");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let knewstuff = dir.path().join("forged\nWARN g-unread");
+        fs::create_dir_all(&knewstuff).unwrap();
+        let closed = knewstuff.join("comic.knsregistry");
+        fs::write(&closed, "").unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(
+            knewstuff.join("wallpaper.knsregistry"),
+            "<hotnewstuffregistry><stuff><name>&forged\nWARN g-entity;</name></stuff></hotnewstuffregistry>\n",
+        )
+        .unwrap();
+
+        let registered = user_registered(
+            &knewstuff,
+            &["comic.knsregistry", "wallpaper.knsregistry"],
+            &[dir.path().to_path_buf()],
+        );
+
+        let reasons: Vec<String> = registered
+            .unread
+            .into_iter()
+            .map(|unread| match unread {
+                UnreadRegistry::File { error, .. } => error,
+                UnreadRegistry::Directory { why, .. } => why,
+            })
+            .collect();
+        let shown = format!("{}/forged\\nWARN g-unread", dir.path().display());
+        assert_eq!(
+            reasons,
+            [
+                format!("\"{shown}/comic.knsregistry\": Permission denied (os error 13)"),
+                format!(
+                    "failed to parse knewstuff registry: \"{shown}/wallpaper.knsregistry\": unresolved entity reference &forged\\nWARN g-entity;"
+                ),
+            ]
         );
     }
 
