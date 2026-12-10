@@ -1002,6 +1002,67 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "[General]\n");
     }
 
+    const MTREE_REFUSAL_CHILD: &str =
+        "installer::tests::an_mtree_refusal_with_either_closing_line_installs_raw";
+
+    /// A fake `bsdtar` whose listing answers with the mtree reader's refusal and
+    /// closes its stderr with `bsdtar`'s delayed-error line, `delayed` being the
+    /// dot an earlier release prints.
+    fn mtree_refusal_bsdtar(delayed: &str) -> String {
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-t\" ]; then\n  printf 'Archive Format: mtree,  Compression: none\\n'\n  printf 'bsdtar: Missing type keyword in mtree specification\\nbsdtar: Error exit delayed from previous errors{delayed}\\n' >&2\n  exit 1\nfi\nexit 1\n"
+        )
+    }
+
+    /// A download the mtree reader refuses installs as the color scheme file
+    /// whichever spelling of `bsdtar`'s closing line the release prints.
+    #[test]
+    fn an_mtree_refusal_with_either_closing_line_installs_raw() {
+        if std::env::var_os("PU_TEST_MTREE_REFUSAL").is_some() {
+            let root = PathBuf::from(std::env::var("PU_TEST_ROOT").unwrap());
+            let component = color_scheme(&root.join("installed/FakeScheme.colors"));
+            std::fs::create_dir_all(component.path.parent().unwrap()).unwrap();
+            let temp = root.join("work");
+            std::fs::create_dir_all(&temp).unwrap();
+
+            install_raw_download(&root.join("download"), &component, &temp);
+
+            assert_eq!(
+                std::fs::read_to_string(&component.path).unwrap(),
+                "[General]\n"
+            );
+            std::fs::write(std::env::var_os("PU_TEST_CHILD_DONE").unwrap(), b"ok").unwrap();
+            return;
+        }
+
+        for dot in ["", "."] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            let bin = root.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            write_script(&bin.join("bsdtar"), &mtree_refusal_bsdtar(dot));
+            std::fs::write(root.join("download"), "[General]\n").unwrap();
+            let done = root.join("child-done");
+
+            let output = run_child(
+                MTREE_REFUSAL_CHILD,
+                &bin,
+                &[
+                    ("PU_TEST_MTREE_REFUSAL", "1"),
+                    ("PU_TEST_ROOT", root.to_str().unwrap()),
+                    ("PU_TEST_CHILD_DONE", done.to_str().unwrap()),
+                ],
+            );
+            assert!(
+                output.status.success() && done.exists(),
+                "the {dot:?} spelling failed ({}; body completed: {})\n--- stderr\n{}",
+                output.status,
+                done.exists(),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+    }
+
     #[test]
     fn a_raw_wallpaper_installs_as_the_component_file() {
         let root = tempfile::tempdir().unwrap();
@@ -1433,6 +1494,13 @@ exit 0
         archive
     }
 
+    /// The whole stderr a refused listing prints, in either spelling of
+    /// `bsdtar`'s closing line: the releases before 3.8.7 end it with a dot.
+    fn refused_listing(refusals: &str) -> [String; 2] {
+        ["", "."]
+            .map(|dot| format!("{refusals}\nbsdtar: Error exit delayed from previous errors{dot}"))
+    }
+
     /// A member name holding `bsdtar`'s closing line cannot forge it: `bsdtar`
     /// escapes the name's newline onto the member's own line, the real closing
     /// line is the listing's last, and the tar reader's refusal stays extract.
@@ -1451,10 +1519,11 @@ exit 0
             .expect_err("a member naming the closing line installed as the component");
 
         assert_eq!(failure.kind, FailureKind::Extract, "{}", failure.message);
-        assert_eq!(
-            failure.message,
-            "bsdtar: Line too long\nbsdtar: Error exit delayed from previous errors",
-            "the fixture is not the tar reader's refusal"
+        let expected = refused_listing("bsdtar: Line too long");
+        assert!(
+            expected.contains(&failure.message),
+            "the fixture is not the tar reader's refusal: {:?}",
+            failure.message
         );
     }
 
@@ -1473,10 +1542,11 @@ exit 0
             .expect_err("a refused tar answering like the mtree reader installed as the component");
 
         assert_eq!(failure.kind, FailureKind::Extract, "{}", failure.message);
-        assert_eq!(
-            failure.message,
-            "bsdtar: Line too long\nbsdtar: Error exit delayed from previous errors",
-            "the fixture is not the tar reader's refusal"
+        let expected = refused_listing("bsdtar: Line too long");
+        assert!(
+            expected.contains(&failure.message),
+            "the fixture is not the tar reader's refusal: {:?}",
+            failure.message
         );
     }
 
@@ -1500,11 +1570,11 @@ exit 0
             "{filter}: {}",
             failure.message
         );
-        assert_eq!(
-            failure.message,
-            "bsdtar: Missing type keyword in mtree specification\n\
-             bsdtar: Error exit delayed from previous errors",
-            "{filter}: the filter did not decode a one-line section header"
+        let expected = refused_listing("bsdtar: Missing type keyword in mtree specification");
+        assert!(
+            expected.contains(&failure.message),
+            "{filter}: the filter did not decode a one-line section header: {:?}",
+            failure.message
         );
     }
 

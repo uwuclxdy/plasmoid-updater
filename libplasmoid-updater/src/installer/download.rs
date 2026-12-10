@@ -428,8 +428,13 @@ fn listing_timeout(timeout: Duration) -> ComponentFailure {
 /// on.
 const UNRECOGNIZED_FORMAT: &str = "bsdtar: Error opening archive: Unrecognized archive format";
 
-/// The line `bsdtar` adds once a listing that printed warnings has ended.
-const ERROR_EXIT_DELAYED: &str = "bsdtar: Error exit delayed from previous errors";
+/// The line `bsdtar` adds once a listing that printed warnings has ended:
+/// libarchive 3.8.7 dropped the dot 3.8.6 and the earlier releases end it with
+/// (`tar/bsdtar.c` at the release tags).
+const ERROR_EXIT_DELAYED: [&str; 2] = [
+    "bsdtar: Error exit delayed from previous errors",
+    "bsdtar: Error exit delayed from previous errors.",
+];
 
 /// The closing line `bsdtar -tvv` prints for the mtree reader refusing the
 /// download it bid on, with no filter decoding it: the one answer the raw route
@@ -445,17 +450,21 @@ fn is_listing_trailer(line: &str) -> bool {
     line.starts_with("Archive Format: ") && line.contains(",  Compression: ")
 }
 
-/// Every message libarchive 3.8.11's mtree reader prints for a download it read
-/// as an mtree specification and refused, as the fixed head and tail of the
-/// line around the value the message interpolates: the `archive_set_error`
-/// strings of `archive_read_support_format_mtree.c` and `archive_pack_dev.c`.
-/// The tar reader prints `Line too long` too
+/// Every message the mtree reader prints for a download it read as an mtree
+/// specification and refused, as the fixed head and tail of the line around the
+/// value the message interpolates: the `archive_set_error` strings of
+/// `archive_read_support_format_mtree.c` and `archive_pack_dev.c` in the tagged
+/// sources of libarchive 3.6.2, 3.7.2, 3.7.4, 3.7.7, 3.8.1, 3.8.5, 3.8.8 and
+/// 3.8.11, the releases read. The tar reader prints `Line too long` too
 /// (`archive_read_support_format_tar.c`), so the messages alone decide nothing:
 /// [`refused_as_mtree`] reads the listing's closing line beside them.
-/// Left out: the allocation and programmer-error messages, which are the parser
-/// failing rather than the specification refused, and the "Can't open", "Could
-/// not fstat", "different type" and "Can't read" ones only a file the reader's
-/// `checkfs` option opens reaches, which `bsdtar` never turns on.
+/// Left out: the allocation and programmer-error messages, which are the
+/// parser failing rather than the specification refused, and the "Can't open",
+/// "Could not fstat", "different type" and "Can't read" ones only a file the
+/// reader's `checkfs` option opens reaches, which `bsdtar` never turns on.
+/// Also left out: `Non-printable character 0x%02X`, which 3.8.11's reader sets
+/// and then replaces with `Can't parse line <n>` before returning, so `bsdtar`
+/// never prints it (measured 2026-12-10 on libarchive 3.8.11).
 const MTREE_REFUSALS: &[(&str, &str)] = &[
     ("Missing type keyword in mtree specification", ""),
     ("Can't parse line ", ""),
@@ -481,18 +490,21 @@ const MTREE_REFUSALS: &[(&str, &str)] = &[
 /// Whether a listing failure is the mtree reader refusing the download it bid
 /// on: the listing's last line names the mtree reader with no filter, and every
 /// stderr line is one of [`MTREE_REFUSALS`], after dropping
-/// [`ERROR_EXIT_DELAYED`] when it ends them. The tar reader prints `Line too
-/// long` too, and a compressed stream of mtree text prints the same message
-/// through its filter, so a reader or filter of its own in that line keeps the
-/// extract failure. A line-level refusal (`Can't parse line`, `Line too long`,
-/// `/unset`) closes `Archive Format: (null)`, so it keeps the extract failure
-/// too.
+/// [`ERROR_EXIT_DELAYED`] when it ends them, in either spelling. The tar reader
+/// prints `Line too long` too, and a compressed stream of mtree text prints the
+/// same message through its filter, so a reader or filter of its own in that
+/// line keeps the extract failure. A line-level refusal (`Can't parse line`,
+/// `Line too long`, `/unset`) closes `Archive Format: (null)`, so it keeps the
+/// extract failure too.
 fn refused_as_mtree(detail: &str, trailer: Option<&str>) -> bool {
     if trailer != Some(MTREE_TRAILER) {
         return false;
     }
     let mut lines: Vec<&str> = detail.lines().collect();
-    if lines.last() == Some(&ERROR_EXIT_DELAYED) {
+    if lines
+        .last()
+        .is_some_and(|line| ERROR_EXIT_DELAYED.contains(line))
+    {
         lines.pop();
     }
     !lines.is_empty()
@@ -1398,9 +1410,9 @@ exec "$PU_TEST_REAL_BSDTAR" "$@"
         );
     }
 
-    /// Every message libarchive 3.8.11's mtree reader prints for a refused
-    /// specification is in [`MTREE_REFUSALS`] with the input that measured it,
-    /// and reads as the reader's refusal beside the mtree trailer. The three
+    /// Every message [`MTREE_REFUSALS`] holds is one libarchive 3.8.11's mtree
+    /// reader prints for a refused specification, with the input that measured
+    /// it, and reads as the reader's refusal beside the mtree trailer. The three
     /// line-level answers close `Archive Format: (null)` in a real listing and
     /// stay extract; the trailer test below pins that.
     #[test]
@@ -1480,6 +1492,46 @@ exec "$PU_TEST_REAL_BSDTAR" "$@"
                 "{input} without the listing's closing line: {detail:?}"
             );
         }
+    }
+
+    /// The closing line's spelling differs across libarchive releases: the
+    /// releases before 3.8.7 end it with a dot, later ones do not. Either
+    /// spelling is dropped whole, and nothing longer is.
+    #[test]
+    fn both_spellings_of_the_closing_line_are_dropped_whole() {
+        for delayed in [
+            "bsdtar: Error exit delayed from previous errors",
+            "bsdtar: Error exit delayed from previous errors.",
+        ] {
+            let detail = format!("bsdtar: Missing type keyword in mtree specification\n{delayed}");
+            assert!(
+                refused_as_mtree(&detail, Some(MTREE_TRAILER)),
+                "a refused specification closed by {delayed:?}"
+            );
+            assert!(
+                !refused_as_mtree(delayed, Some(MTREE_TRAILER)),
+                "the closing line alone, spelled {delayed:?}, as a refusal"
+            );
+        }
+        for longer in [
+            "bsdtar: Error exit delayed from previous errors. ",
+            "bsdtar: Error exit delayed from previous errors..",
+            "bsdtar: Error exit delayed from previous errors; see the warnings",
+            "bsdtar: Error exit delayed from previous errorses",
+            "bsdtar: warning: Error exit delayed from previous errors.",
+            "bsdtar: warning: bsdtar: Error exit delayed from previous errors.",
+        ] {
+            let detail = format!("bsdtar: Missing type keyword in mtree specification\n{longer}");
+            assert!(
+                !refused_as_mtree(&detail, Some(MTREE_TRAILER)),
+                "the longer line {longer:?} was dropped"
+            );
+        }
+        let not_last = "bsdtar: Error exit delayed from previous errors.\nbsdtar: Missing type keyword in mtree specification";
+        assert!(
+            !refused_as_mtree(not_last, Some(MTREE_TRAILER)),
+            "the closing line was dropped before the refusal"
+        );
     }
 
     /// The closing line decides which reader refused and through which filter,
