@@ -509,6 +509,18 @@ fn row9_parts(record: &Path) -> (String, &'static str) {
     )
 }
 
+/// The line discovery logs for the fake scheme's registry entry at `path`,
+/// which lies in none of the user data directories.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the run quotes this path in its debug form"
+)]
+fn outside_line(path: &Path) -> String {
+    format!(
+        "ignoring Color Scheme entry {SCHEME_NAME:?}: {path:?} is outside the user data directories"
+    )
+}
+
 fn row2_parts(name: &str) -> (String, &'static str) {
     (
         format!("{name:?}: installing it unprotected: no install record could be written ("),
@@ -639,8 +651,9 @@ fn a_kill_under_another_spelling_of_the_data_or_cache_home_is_repaired() {
     );
     assert!(!record_of(&comic_dir(&sandbox)).exists());
 
-    // A relative cache home, both runs from the same directory, the next run
-    // an `update` that installs from the restored tree.
+    // A relative cache home, which the run ignores for the default under the
+    // home directory: both runs share that default, and the next run is an
+    // `update` that installs from the restored tree.
     let sandbox = Sandbox::new();
     install_old_comic(&sandbox);
     let cwd = root(&sandbox);
@@ -1473,9 +1486,11 @@ fn a_registry_components_update_holds_its_record_under_a_dotdot_data_home() {
     assert!(!record_of(&sandbox.scheme_path()).exists());
 }
 
-/// A record beside a component the KNewStuff registry names outside this data
-/// home's type directories: `check` reports the component through it, and the
-/// next `update` restores the component before it installs anything.
+/// A record beside an install the KNewStuff registry names outside the user
+/// data directories (a data home the scheme was installed under earlier):
+/// the entry is no component, but `check` reports the record's install through
+/// it, and the next `update` restores that install before it installs
+/// anything, updating nothing.
 #[test]
 fn a_record_beside_a_registry_component_outside_the_data_home_is_found() {
     const TEST: &str = "a_record_beside_a_registry_component_outside_the_data_home_is_found";
@@ -1489,13 +1504,16 @@ fn a_record_beside_a_registry_component_outside_the_data_home_is_found() {
             let row = &result.diagnostics[0];
             assert_eq!(
                 (row.name.as_str(), row.path.as_path(), row.reason.as_str()),
-                (SCHEME_NAME, elsewhere.as_path(), PENDING_REASON)
+                (SCHEME_FILE, elsewhere.as_path(), PENDING_REASON)
             );
         } else {
             let result = outcome.update();
-            assert_eq!(result.succeeded.len(), 1, "{result:?}");
+            assert!(
+                result.succeeded.is_empty() && result.failed.is_empty(),
+                "{result:?}"
+            );
         }
-        assert_eq!(warnings(), Vec::<String>::new());
+        assert_eq!(warnings(), [outside_line(&elsewhere)]);
         child.done();
         return;
     }
@@ -1519,21 +1537,85 @@ fn a_record_beside_a_registry_component_outside_the_data_home_is_found() {
     run(&sandbox, TEST, store.url(), "check", &env);
     assert_content(&elsewhere, "half\n");
     run(&sandbox, TEST, store.url(), "update", &env);
-    assert_content(&elsewhere, NEW_CONTENT);
+    assert_content(&elsewhere, OLD_CONTENT);
     assert!(!record.exists());
     let own = own_backups(&sandbox, "color-schemes", SCHEME_FILE, &[TS]);
-    assert_eq!(own.len(), 1, "{own:?}");
-    assert_content(&own[0], OLD_CONTENT);
+    assert_eq!(own, Vec::<PathBuf>::new(), "the update backed it up");
 }
 
-/// A lost record beside a current registry component outside this data home's
-/// type directories goes with the next `update`, which logs nothing.
+/// A registry entry naming a file in the config folder, which is no user data
+/// directory: an `update` skips the entry with the outside line alone and
+/// updates nothing, yet the record a killed run left beside the file is found,
+/// and the file is restored from the backup it names.
 #[test]
-fn a_lost_record_beside_a_registry_component_outside_the_data_home_is_settled() {
-    const TEST: &str = "a_lost_record_beside_a_registry_component_outside_the_data_home_is_settled";
+fn an_entry_outside_the_user_data_directories_is_skipped_and_its_record_repaired() {
+    const TEST: &str =
+        "an_entry_outside_the_user_data_directories_is_skipped_and_its_record_repaired";
     if let Some(child) = common::child() {
-        drop(child_call(&child).update());
-        assert_eq!(warnings(), Vec::<String>::new());
+        let elsewhere = PathBuf::from(std::env::var("PU_RECORD_SCHEME").unwrap());
+        let result = child_call(&child).update();
+        assert!(
+            result.succeeded.is_empty() && result.failed.is_empty(),
+            "{result:?}"
+        );
+        assert_eq!(warnings(), [outside_line(&elsewhere)]);
+        child.done();
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let elsewhere = sandbox
+        .xdg_config_home()
+        .join("color-schemes")
+        .join(SCHEME_FILE);
+    install_scheme_at(&sandbox, &elsewhere, "half\n");
+    let backup = plant_file_backup(
+        &backup_root(&sandbox),
+        TS,
+        "color-schemes",
+        SCHEME_FILE,
+        OLD_CONTENT,
+    );
+    let record = plant_record(&elsewhere, &backup);
+    let store = FakeStore::start(Listing::default());
+    let env = [("PU_RECORD_SCHEME", elsewhere.as_os_str())];
+
+    run_checking(&sandbox, TEST, store.url(), "update", &env, None, || {
+        assert_content(&elsewhere, OLD_CONTENT);
+        assert!(!record.exists(), "the repaired record stayed");
+        let own = own_backups(&sandbox, "color-schemes", SCHEME_FILE, &[TS]);
+        assert_eq!(own, Vec::<PathBuf>::new(), "the update backed it up");
+    });
+}
+
+/// A lost record beside an install the registry names outside the user data
+/// directories is kept and named by `check` and by `update`: the entry is no
+/// component, so no run offers to reinstall it, and each run logs the outside
+/// line and the record's own row.
+#[test]
+fn a_lost_record_beside_a_registry_install_outside_the_data_home_is_kept_and_named() {
+    const TEST: &str =
+        "a_lost_record_beside_a_registry_install_outside_the_data_home_is_kept_and_named";
+    if let Some(child) = common::child() {
+        let elsewhere = PathBuf::from(std::env::var("PU_RECORD_SCHEME").unwrap());
+        let lost = PathBuf::from(std::env::var("PU_RECORD_LOST").unwrap());
+        let outcome = child_call(&child);
+        if mode() == "check" {
+            let result = outcome.check();
+            assert!(result.available_updates.is_empty(), "{result:?}");
+        } else {
+            let result = outcome.update();
+            assert!(
+                result.succeeded.is_empty() && result.failed.is_empty(),
+                "{result:?}"
+            );
+        }
+        assert_eq!(
+            warnings(),
+            [
+                outside_line(&elsewhere),
+                row8(&elsewhere, &lost, &record_of(&elsewhere)),
+            ]
+        );
         child.done();
         return;
     }
@@ -1543,19 +1625,30 @@ fn a_lost_record_beside_a_registry_component_outside_the_data_home_is_settled() 
         .join("dataA/color-schemes")
         .join(SCHEME_FILE);
     install_scheme_at(&sandbox, &elsewhere, OLD_CONTENT);
-    let record = plant_record(
-        &elsewhere,
-        &lost_backup(&sandbox, "color-schemes", SCHEME_FILE),
-    );
+    let lost = lost_backup(&sandbox, "color-schemes", SCHEME_FILE);
+    let record = plant_record(&elsewhere, &lost);
+    let before = std::fs::read(&record).unwrap();
     let store = FakeStore::start(Listing {
         version: OLD_VERSION,
         ..Listing::default()
     });
-    run(&sandbox, TEST, store.url(), "update", &[]);
-    assert!(
-        !record.exists(),
-        "the lost record outside the data home stayed"
+    let env = [
+        ("PU_RECORD_SCHEME", elsewhere.as_os_str()),
+        ("PU_RECORD_LOST", lost.as_os_str()),
+    ];
+    run(&sandbox, TEST, store.url(), "check", &env);
+    assert_eq!(
+        std::fs::read(&record).unwrap(),
+        before,
+        "check changed the lost record"
     );
+    run(&sandbox, TEST, store.url(), "update", &env);
+    assert_eq!(
+        std::fs::read(&record).unwrap(),
+        before,
+        "the update changed the lost record"
+    );
+    assert_content(&elsewhere, OLD_CONTENT);
 }
 
 /// Two color schemes in one registry: the store's fake scheme at `first`, and
@@ -1609,9 +1702,10 @@ const PLANTED: [&str; 6] = [
     "2020-01-06T00-00-00",
 ];
 
-/// Retention keeps the backup an open record names, beside a registry
-/// component outside this data home whose restore cannot land, while another
-/// component's update prunes its type past the keep count.
+/// Retention keeps the backup an open record names, beside an install the
+/// registry names outside the user data directories whose restore cannot
+/// land, while another component's update prunes its type past the keep
+/// count.
 #[test]
 fn retention_keeps_the_backup_an_open_record_names() {
     const TEST: &str = "retention_keeps_the_backup_an_open_record_names";
@@ -1669,9 +1763,12 @@ fn an_unlistable_site_dir_is_reported_and_retention_spares_every_backup() {
         let error = std::fs::read_dir(&site).expect_err("the site stayed listable in the child");
         assert_eq!(
             warnings(),
-            [format!(
-                "cannot read the install records in {site:?} ({error}), so this run deletes no old backup"
-            )]
+            [
+                format!(
+                    "cannot read the install records in {site:?} ({error}), so this run deletes no old backup"
+                ),
+                outside_line(&site.join(SCHEME_FILE)),
+            ]
         );
         child.done();
         return;
@@ -1721,8 +1818,15 @@ fn a_site_readable_again_before_retention_still_spares_every_backup() {
     if let Some(child) = common::child() {
         let data = PathBuf::from(std::env::var("XDG_DATA_HOME").unwrap());
         let site = data.join("color-schemes");
+        let elsewhere = PathBuf::from(std::env::var("PU_RECORD_SCHEME").unwrap());
         let result = child_call(&child).update();
-        assert_eq!(result.succeeded.len(), 2, "{result:?}");
+        assert_eq!(result.succeeded.len(), 1, "{result:?}");
+        assert_eq!(result.succeeded[0].name, COMIC_NAME, "{result:?}");
+        assert!(
+            warnings().contains(&outside_line(&elsewhere)),
+            "{:?}",
+            warnings()
+        );
         let warning: Vec<String> = warnings()
             .into_iter()
             .filter(|line| line.starts_with("cannot read the install records in "))
@@ -1744,8 +1848,10 @@ fn a_site_readable_again_before_retention_still_spares_every_backup() {
         .join(SCHEME_FILE);
     install_scheme_at(&sandbox, &elsewhere, OLD_CONTENT);
     let base = backup_root(&sandbox);
+    // The comic is the one install, so its type's backups are the ones
+    // retention would prune.
     for ts in PLANTED {
-        plant_file_backup(&base, ts, "color-schemes", "Other.colors", "planted\n");
+        plant_file_backup(&base, ts, "comic-plugins", COMIC_DIR, "planted\n");
     }
     let site = sandbox.data_home().join("color-schemes");
     std::fs::create_dir_all(&site).unwrap();
@@ -1761,8 +1867,9 @@ fn a_site_readable_again_before_retention_still_spares_every_backup() {
         }],
         ..Listing::default()
     });
+    let env = [("PU_RECORD_SCHEME", elsewhere.as_os_str())];
 
-    run(&sandbox, TEST, store.url(), "update", &[]);
+    run(&sandbox, TEST, store.url(), "update", &env);
 
     std::fs::set_permissions(&site, std::fs::Permissions::from_mode(0o755)).unwrap();
     for ts in PLANTED {
@@ -1787,10 +1894,20 @@ fn a_check_that_could_not_read_a_site_spares_a_later_installs_retention() {
         capture_logs();
         let data = PathBuf::from(std::env::var("XDG_DATA_HOME").unwrap());
         let site = data.join("color-schemes");
+        let elsewhere = PathBuf::from(std::env::var("PU_RECORD_SCHEME").unwrap());
         let error = std::fs::read_dir(&site).expect_err("the site was listable before the check");
         let config = config(&child);
         let report = check(&config, &Quiet).unwrap();
         assert_eq!(report.available_updates.len(), 1, "{report:?}");
+        assert_eq!(
+            report.available_updates[0].installed.name, "Other",
+            "{report:?}"
+        );
+        assert!(
+            warnings().contains(&outside_line(&elsewhere)),
+            "{:?}",
+            warnings()
+        );
         std::fs::set_permissions(&site, std::fs::Permissions::from_mode(0o755)).unwrap();
         let result = install(&report.available_updates, &config, &Quiet).unwrap();
         assert_eq!(result.succeeded.len(), 1, "{result:?}");
@@ -1812,7 +1929,11 @@ fn a_check_that_could_not_read_a_site_spares_a_later_installs_retention() {
         .home_dir()
         .join("dataA/color-schemes")
         .join(SCHEME_FILE);
-    install_scheme_at(&sandbox, &elsewhere, OLD_CONTENT);
+    // The registry also names `Other.colors` in the data home, the update
+    // that takes a color scheme backup and so meets retention.
+    register_two_schemes(&sandbox, &elsewhere);
+    std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+    std::fs::write(&elsewhere, OLD_CONTENT).unwrap();
     let base = backup_root(&sandbox);
     for ts in PLANTED {
         plant_file_backup(&base, ts, "color-schemes", "Other.colors", "planted\n");
@@ -1820,9 +1941,10 @@ fn a_check_that_could_not_read_a_site_spares_a_later_installs_retention() {
     let site = sandbox.data_home().join("color-schemes");
     std::fs::create_dir_all(&site).unwrap();
     std::fs::set_permissions(&site, std::fs::Permissions::from_mode(0o311)).unwrap();
-    let store = FakeStore::start(Listing::default());
+    let store = other_scheme_store();
+    let env = [("PU_RECORD_SCHEME", elsewhere.as_os_str())];
 
-    sandbox.run_child(TEST, store.url());
+    run(&sandbox, TEST, store.url(), "check", &env);
 
     std::fs::set_permissions(&site, std::fs::Permissions::from_mode(0o755)).unwrap();
     for ts in PLANTED {
@@ -1858,9 +1980,19 @@ fn a_check_that_could_not_read_a_registry_spares_a_later_installs_retention() {
         // assertion does not carry a locale's translation of it.
         let error =
             std::fs::read(&registry).expect_err("the registry was readable before the check");
+        let elsewhere = PathBuf::from(std::env::var("PU_RECORD_SCHEME").unwrap());
         let config = config(&child);
         let report = check(&config, &Quiet).unwrap();
         assert_eq!(report.available_updates.len(), 1, "{report:?}");
+        assert_eq!(
+            report.available_updates[0].installed.name, "Other",
+            "{report:?}"
+        );
+        assert!(
+            warnings().contains(&outside_line(&elsewhere)),
+            "{:?}",
+            warnings()
+        );
         std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o644)).unwrap();
         let result = install(&report.available_updates, &config, &Quiet).unwrap();
         assert_eq!(result.succeeded.len(), 1, "{result:?}");
@@ -1883,7 +2015,11 @@ fn a_check_that_could_not_read_a_registry_spares_a_later_installs_retention() {
         .home_dir()
         .join("dataA/color-schemes")
         .join(SCHEME_FILE);
-    install_scheme_at(&sandbox, &elsewhere, OLD_CONTENT);
+    // The registry also names `Other.colors` in the data home, the update
+    // that takes a color scheme backup and so meets retention.
+    register_two_schemes(&sandbox, &elsewhere);
+    std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+    std::fs::write(&elsewhere, OLD_CONTENT).unwrap();
     let base = backup_root(&sandbox);
     for ts in PLANTED {
         plant_file_backup(&base, ts, "color-schemes", "Other.colors", "planted\n");
@@ -1895,8 +2031,11 @@ fn a_check_that_could_not_read_a_registry_spares_a_later_installs_retention() {
     )
     .unwrap();
     std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let store = FakeStore::start(Listing::default());
-    let env = [("PU_RECORD_REGISTRY", registry.as_os_str())];
+    let store = other_scheme_store();
+    let env = [
+        ("PU_RECORD_REGISTRY", registry.as_os_str()),
+        ("PU_RECORD_SCHEME", elsewhere.as_os_str()),
+    ];
 
     run(&sandbox, TEST, store.url(), "check", &env);
 
@@ -1940,8 +2079,8 @@ fn two_comics_registry(sandbox: &Sandbox, other: &Path) -> String {
     )
 }
 
-/// A comic registry that names a component outside this data home's type
-/// directories, beside which a killed run left its record, cannot be parsed:
+/// A comic registry that names an install outside the user data directories,
+/// beside which a killed run left its record, cannot be parsed:
 /// the record's site is unknown, so the run says it could not read that
 /// registry and retention keeps the backup the record names, while another
 /// update of that type passes the keep count. With the same registry intact,
@@ -2088,23 +2227,26 @@ fn an_unreadable_registry_is_reported_and_retention_spares_every_backup() {
 fn a_site_under_a_regular_file_is_no_error() {
     const TEST: &str = "a_site_under_a_regular_file_is_no_error";
     if let Some(child) = common::child() {
+        let elsewhere = PathBuf::from(std::env::var("PU_RECORD_SCHEME").unwrap());
         let result = child_call(&child).update();
         assert_eq!(result.succeeded.len(), 1, "{result:?}");
-        assert_eq!(warnings(), Vec::<String>::new());
+        assert_eq!(warnings(), [outside_line(&elsewhere)]);
         child.done();
         return;
     }
     let sandbox = Sandbox::new();
     let blocker = sandbox.home_dir().join("blocker");
     std::fs::write(&blocker, b"a file, not a directory").unwrap();
-    register_two_schemes(&sandbox, &blocker.join("color-schemes").join(SCHEME_FILE));
+    let elsewhere = blocker.join("color-schemes").join(SCHEME_FILE);
+    register_two_schemes(&sandbox, &elsewhere);
     let base = backup_root(&sandbox);
     for ts in PLANTED {
         plant_file_backup(&base, ts, "color-schemes", "Other.colors", "planted\n");
     }
     let store = other_scheme_store();
+    let env = [("PU_RECORD_SCHEME", elsewhere.as_os_str())];
 
-    run_checking(&sandbox, TEST, store.url(), "update", &[], None, || {
+    run_checking(&sandbox, TEST, store.url(), "update", &env, None, || {
         let pruned = PLANTED.iter().filter(|ts| !base.join(ts).exists()).count();
         assert_eq!(pruned, 2, "retention kept what it should prune");
     });
@@ -2117,22 +2259,25 @@ fn a_site_under_a_regular_file_is_no_error() {
 fn a_site_too_long_to_name_is_no_error() {
     const TEST: &str = "a_site_too_long_to_name_is_no_error";
     if let Some(child) = common::child() {
+        let elsewhere = PathBuf::from(std::env::var("PU_RECORD_SCHEME").unwrap());
         let result = child_call(&child).update();
         assert_eq!(result.succeeded.len(), 1, "{result:?}");
-        assert_eq!(warnings(), Vec::<String>::new());
+        assert_eq!(warnings(), [outside_line(&elsewhere)]);
         child.done();
         return;
     }
     let sandbox = Sandbox::new();
     let too_long = sandbox.home_dir().join("n".repeat(300));
-    register_two_schemes(&sandbox, &too_long.join("color-schemes").join(SCHEME_FILE));
+    let elsewhere = too_long.join("color-schemes").join(SCHEME_FILE);
+    register_two_schemes(&sandbox, &elsewhere);
     let base = backup_root(&sandbox);
     for ts in PLANTED {
         plant_file_backup(&base, ts, "color-schemes", "Other.colors", "planted\n");
     }
     let store = other_scheme_store();
+    let env = [("PU_RECORD_SCHEME", elsewhere.as_os_str())];
 
-    run_checking(&sandbox, TEST, store.url(), "update", &[], None, || {
+    run_checking(&sandbox, TEST, store.url(), "update", &env, None, || {
         let pruned = PLANTED.iter().filter(|ts| !base.join(ts).exists()).count();
         assert_eq!(pruned, 2, "retention kept what it should prune");
     });

@@ -56,17 +56,35 @@ pub(crate) fn scan_registry_components(
 /// The user's KNewStuff registry is writable by anything running as the user,
 /// so an entry whose install path lies outside the user's data directories
 /// (or dodges them with `..`) is dropped: it would otherwise name a write
-/// target the user does not own.
+/// target the user does not own. An entry whose path is no direct child of
+/// one of the type's user install folders is dropped too. Two entries naming
+/// one install are one component, the first entry's: the registry writer
+/// rewrites that entry and drops the rest.
 fn user_components(
     component_type: ComponentType,
     entries: Vec<RegistryEntry>,
     roots: &[PathBuf],
 ) -> Vec<InstalledComponent> {
-    let roots = normalized_roots(roots);
+    user_components_in(
+        component_type,
+        entries,
+        &utils::InstallDirs::user(component_type, roots),
+    )
+}
+
+/// [`user_components`] against the install folders `install_dirs` gives the
+/// run's mode, so a test builds every directory it compares against from the
+/// values it sets.
+fn user_components_in(
+    component_type: ComponentType,
+    entries: Vec<RegistryEntry>,
+    install_dirs: &utils::InstallDirs,
+) -> Vec<InstalledComponent> {
+    let mut seen = HashSet::new();
     entries
         .into_iter()
         .filter_map(|entry| {
-            let (path, directory_name) = match admit(entry.installed_path, &roots) {
+            let (path, directory_name) = match admit(&entry.installed_path, install_dirs) {
                 Ok(admitted) => admitted,
                 #[expect(
                     clippy::unnecessary_debug_formatting,
@@ -76,6 +94,30 @@ fn user_components(
                     log::warn!(
                         target: "registry",
                         "ignoring {component_type} entry {:?}: {path:?} is outside the user data directories",
+                        entry.name,
+                    );
+                    return None;
+                }
+                #[expect(
+                    clippy::unnecessary_debug_formatting,
+                    reason = "the path is the registry's text, quoted as data"
+                )]
+                Err(Refused::TopLevel(path)) => {
+                    log::warn!(
+                        target: "registry",
+                        "ignoring {component_type} entry {:?}: {path:?} names a top-level folder, not one component",
+                        entry.name,
+                    );
+                    return None;
+                }
+                #[expect(
+                    clippy::unnecessary_debug_formatting,
+                    reason = "the path is the registry's text, quoted as data"
+                )]
+                Err(Refused::NotChild(path)) => {
+                    log::warn!(
+                        target: "registry",
+                        "ignoring {component_type} entry {:?}: {path:?} is not directly inside any {component_type} install folder",
                         entry.name,
                     );
                     return None;
@@ -90,6 +132,9 @@ fn user_components(
                 }
                 Err(Refused::Nameless) => return None,
             };
+            if !seen.insert(utils::normalize_path(&path)) {
+                return None;
+            }
             Some(InstalledComponent {
                 name: entry.name,
                 directory_name,
@@ -103,20 +148,19 @@ fn user_components(
         .collect()
 }
 
-/// The user's data directories folded the way a registry path is compared: a
-/// registry records the resolved spelling, while an XDG variable can be
-/// spelled with `.` or `..`.
-fn normalized_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
-    roots
-        .iter()
-        .map(|root| utils::normalize_path(root))
-        .collect()
-}
-
 /// Why a registry entry's install path names no component a run may touch.
 enum Refused {
-    /// The path lies outside every root, or dodges them with `..`.
+    /// The path lies in none of the run's data directories and is no folder
+    /// above one, a root or an install folder, or it dodges them with `..`.
     Outside(PathBuf),
+    /// The path is a run root, a data directory, an install folder of any
+    /// type or a folder above one, which holds components and is never one,
+    /// so an update must not back it up or replace it.
+    TopLevel(PathBuf),
+    /// The path lies in a data directory but is no direct child of one of its
+    /// type's install folders, so it names no component an update could
+    /// replace.
+    NotChild(PathBuf),
     /// The path names one of the installer's hidden siblings, which carry the
     /// component's own metadata and name.
     Sibling,
@@ -125,12 +169,24 @@ enum Refused {
 }
 
 /// The component path and directory name a registry entry's `installedfile`
-/// names, when it is one a run may touch: under one of `roots`, and not an
-/// installer sibling.
-fn admit(installed: PathBuf, roots: &[PathBuf]) -> std::result::Result<(PathBuf, String), Refused> {
-    let path = utils::resolve_component_path(installed);
-    if !is_contained(&path, roots) {
-        return Err(Refused::Outside(path));
+/// names, resolved against its type's `install_dirs`, when it is one a run may
+/// touch: under one of the run's roots, one component of the type (a direct
+/// child of one of its install folders), and not an installer sibling.
+fn admit(
+    installed: &Path,
+    install_dirs: &utils::InstallDirs,
+) -> std::result::Result<(PathBuf, String), Refused> {
+    let path = install_dirs.resolve(installed);
+    if !(is_contained(&path, install_dirs.roots()) && install_dirs.holds(&path)) {
+        return Err(if climbs(&path) || !path.is_absolute() {
+            Refused::Outside(path)
+        } else if install_dirs.is_top_level(&path) {
+            Refused::TopLevel(path)
+        } else if install_dirs.in_data(&path) {
+            Refused::NotChild(path)
+        } else {
+            Refused::Outside(path)
+        });
     }
     let directory_name = utils::extract_directory_name(&path).ok_or(Refused::Nameless)?;
     if crate::installer::is_installer_sibling(&directory_name) {
@@ -142,8 +198,8 @@ fn admit(installed: PathBuf, roots: &[PathBuf]) -> std::result::Result<(PathBuf,
 /// What the KNewStuff registries a run reads say about where its components
 /// sit.
 pub(crate) struct Registered {
-    /// The install path of every component a registry that could be read
-    /// names.
+    /// The install path every entry of a registry that could be read names
+    /// below one of the run's roots, a component's or not.
     pub(crate) paths: Vec<PathBuf>,
     /// The registry sources that are there but could not be read or looked
     /// at: the components they name are unknown.
@@ -170,15 +226,15 @@ pub(crate) enum UnreadRegistry {
     },
 }
 
-/// The install path of every component the KNewStuff registries this run
-/// reads name, admitted the way discovery admits a registry-only component: a
-/// user run reads the user's registries and keeps paths under the user's data
-/// directories, a `--system` run reads the trusted system registries and keeps
-/// paths under the system data directories trusted now, plus every registry
-/// that is there but could not be read or looked at. It logs nothing of its
-/// own: discovery reports the entries it refuses, the trust check reports a
-/// path it cannot decide, and the caller decides what an unread registry
-/// means.
+/// The install every entry of the KNewStuff registries this run reads names,
+/// resolved the way discovery resolves a registry-only component, kept
+/// whether or not discovery reads it as a component: a user run reads the
+/// user's registries and keeps paths below the user's roots, a `--system` run
+/// reads the trusted system registries and keeps paths below the system data
+/// directories trusted now, plus every registry that is there but could not
+/// be read or looked at. It logs nothing of its own: discovery reports the
+/// entries it refuses, the trust check reports a path it cannot decide, and
+/// the caller decides what an unread registry means.
 pub(crate) fn registered_paths(system: bool) -> Registered {
     let files: Vec<&'static str> = ComponentType::all()
         .iter()
@@ -194,7 +250,7 @@ pub(crate) fn registered_paths(system: bool) -> Registered {
     user_registered(
         &crate::paths::knewstuff_dir(),
         &files,
-        &normalized_roots(&crate::paths::user_data_roots()),
+        &crate::paths::user_data_roots(),
     )
 }
 
@@ -215,7 +271,7 @@ fn unsearchable(dir: &Path) -> Option<std::io::Error> {
 /// under one that can, each registry answers for itself.
 fn user_registered(knewstuff: &Path, files: &[&str], roots: &[PathBuf]) -> Registered {
     let registries: Vec<PathBuf> = files.iter().map(|file| knewstuff.join(file)).collect();
-    let mut registered = registered_in(&registries, roots);
+    let mut registered = registered_in(&registries, roots, utils::InstallDirs::user);
     if let Some(error) = unsearchable(knewstuff)
         && !registered.unread.is_empty()
     {
@@ -263,7 +319,7 @@ pub(crate) fn system_registered(
         }
     }
     let (registries, mut unread) = system_registries(&roots, files, trust);
-    let mut registered = registered_in(&registries, &roots);
+    let mut registered = registered_in(&registries, &roots, utils::InstallDirs::system);
     registered.unread.append(&mut undecided);
     registered.unread.append(&mut unread);
     registered
@@ -327,39 +383,100 @@ fn system_registries(
     (registries, unread)
 }
 
-/// [`registered_paths`] over `registries`, keeping paths under `roots`. A
-/// registry [`crate::paths::absence`] proves absent names nothing; any other
-/// failure to read or parse one leaves what it names unknown.
-fn registered_in(registries: &[PathBuf], roots: &[PathBuf]) -> Registered {
-    let mut registered = Registered {
-        paths: Vec::new(),
-        unread: Vec::new(),
-    };
+/// [`registered_paths`] over `registries`, keeping the install each entry
+/// names below `roots`, judged against the install folders `install_dirs`
+/// gives the run's mode. A registry [`crate::paths::absence`] proves absent
+/// names nothing; any other failure to read or parse one leaves what it names
+/// unknown.
+fn registered_in(
+    registries: &[PathBuf],
+    roots: &[PathBuf],
+    install_dirs: fn(ComponentType, &[PathBuf]) -> utils::InstallDirs,
+) -> Registered {
+    let mut paths = Vec::new();
+    let mut unread = Vec::new();
     for registry in registries {
+        let install_dirs = registry_type(registry)
+            .map(|component_type| install_dirs(component_type, roots))
+            .unwrap_or_default();
         match read_registry_file(registry) {
-            Ok(entries) => registered.paths.extend(
-                entries
-                    .into_iter()
-                    .filter_map(|entry| admit(entry.installed_path, roots).ok())
-                    .map(|(path, _)| path),
-            ),
+            Ok(entries) => {
+                for entry in entries {
+                    let Some(neighbour) = record_neighbour(&entry.installed_path, &install_dirs)
+                    else {
+                        continue;
+                    };
+                    paths.push(neighbour);
+                }
+            }
             Err(Error::Io { source, .. }) if crate::paths::absence(&source).is_some() => {}
-            Err(error) => registered.unread.push(UnreadRegistry::File {
+            Err(error) => unread.push(UnreadRegistry::File {
                 path: registry.clone(),
                 error: error.to_string(),
             }),
         }
     }
-    registered
+    Registered { paths, unread }
+}
+
+/// The component type whose registry `registry` is, by its file name.
+fn registry_type(registry: &Path) -> Option<ComponentType> {
+    let file = registry.file_name()?;
+    ComponentType::all().iter().copied().find(|component_type| {
+        component_type
+            .registry_file()
+            .is_some_and(|name| file == name)
+    })
 }
 
 /// Returns whether `path` may be an install target: a plain absolute path
 /// under one of `roots`, with no `..` component to escape it.
 fn is_contained(path: &Path, roots: &[PathBuf]) -> bool {
-    !path
-        .components()
+    !climbs(path) && roots.iter().any(|root| path.starts_with(root))
+}
+
+/// Whether `path` holds a `..` step, which can lead out of any directory it
+/// seems to sit in.
+fn climbs(path: &Path) -> bool {
+    path.components()
         .any(|component| matches!(component, std::path::Component::ParentDir))
-        && roots.iter().any(|root| path.starts_with(root))
+}
+
+/// The path a record of a registry entry's install would sit beside: the
+/// install its `installedfile` names, when that lies below one of the run's
+/// roots, component or not. A record an earlier run left beside an install
+/// this run no longer reads as a component is still found and repaired.
+///
+/// A path that resolves to a run root keeps the path an earlier release read
+/// as the component: that release dropped one metadata segment and read the
+/// result as the component, so its record sits beside that result; for a bare
+/// root entry or one metadata segment that result is the root itself, in the
+/// root's parent directory.
+fn record_neighbour(installed: &Path, install_dirs: &utils::InstallDirs) -> Option<PathBuf> {
+    let path = install_dirs.named_install(installed);
+    if climbs(&path) {
+        return None;
+    }
+    let at_root = install_dirs
+        .roots()
+        .iter()
+        .any(|root| utils::normalize_path(&path) == *root);
+    let neighbour = if at_root {
+        match installed.file_name() {
+            Some(name) if utils::is_metadata_name(name) => {
+                utils::normalize_path(installed.parent()?)
+            }
+            _ => path,
+        }
+    } else {
+        path
+    };
+    (!climbs(&neighbour)
+        && install_dirs
+            .roots()
+            .iter()
+            .any(|root| neighbour.starts_with(root)))
+    .then_some(neighbour)
 }
 
 /// Discovers system-wide components of a registry-only type.
@@ -390,13 +507,18 @@ fn scan_system_components_trusting(
         return Ok(Vec::new());
     };
 
-    let trusted_roots: Vec<PathBuf> = roots.iter().filter(|root| trusted(root)).cloned().collect();
+    let trusted_roots: Vec<PathBuf> = roots
+        .iter()
+        .filter(|root| trusted(root))
+        .map(|root| utils::normalize_path(root))
+        .collect();
+    let install_dirs = utils::InstallDirs::system(component_type, &trusted_roots);
     let mut components = Vec::new();
     let mut seen = HashSet::new();
 
     for registry in trusted_registries(&trusted_roots, registry_file, trusted) {
         for entry in read_registry_file(&registry)? {
-            let (path, directory_name) = match admit(entry.installed_path, &trusted_roots) {
+            let (path, directory_name) = match admit(&entry.installed_path, &install_dirs) {
                 Ok(admitted) => admitted,
                 #[expect(
                     clippy::unnecessary_debug_formatting,
@@ -406,6 +528,30 @@ fn scan_system_components_trusting(
                     log::warn!(
                         target: "registry",
                         "ignoring {component_type} system entry {:?}: {path:?} is outside the system data directories",
+                        entry.name,
+                    );
+                    continue;
+                }
+                #[expect(
+                    clippy::unnecessary_debug_formatting,
+                    reason = "the path is the registry's text, quoted as data"
+                )]
+                Err(Refused::TopLevel(path)) => {
+                    log::warn!(
+                        target: "registry",
+                        "ignoring {component_type} system entry {:?}: {path:?} names a top-level folder, not one component",
+                        entry.name,
+                    );
+                    continue;
+                }
+                #[expect(
+                    clippy::unnecessary_debug_formatting,
+                    reason = "the path is the registry's text, quoted as data"
+                )]
+                Err(Refused::NotChild(path)) => {
+                    log::warn!(
+                        target: "registry",
+                        "ignoring {component_type} system entry {:?}: {path:?} is not directly inside any {component_type} install folder",
                         entry.name,
                     );
                     continue;
@@ -508,15 +654,21 @@ fn load_registry_map_trusting(
         return Ok(HashMap::new());
     };
 
-    let registries = if system {
+    let (registries, install_dirs) = if system {
         let trusted_roots: Vec<PathBuf> = system_roots
             .iter()
             .filter(|root| trusted(root))
             .cloned()
             .collect();
-        trusted_registries(&trusted_roots, registry_file, trusted)
+        (
+            trusted_registries(&trusted_roots, registry_file, trusted),
+            utils::InstallDirs::system(component_type, &trusted_roots),
+        )
     } else {
-        vec![user_knewstuff.join(registry_file)]
+        (
+            vec![user_knewstuff.join(registry_file)],
+            mode_install_dirs(component_type, false, system_roots),
+        )
     };
 
     let mut map = HashMap::new();
@@ -529,12 +681,27 @@ fn load_registry_map_trusting(
             continue;
         }
         for entry in read_registry_file(&path)? {
-            if let Some(directory_name) = utils::extract_directory_name(&entry.installed_path) {
+            if let Some(directory_name) = utils::lookup_name(&entry.installed_path, &install_dirs) {
                 map.entry(directory_name).or_insert(entry);
             }
         }
     }
     Ok(map)
+}
+
+/// Where `component_type`'s components sit for a run of this mode: under the
+/// user's data directories for a user run, under `system_roots` for a
+/// `--system` one.
+fn mode_install_dirs(
+    component_type: ComponentType,
+    system: bool,
+    system_roots: &[PathBuf],
+) -> utils::InstallDirs {
+    if system {
+        utils::InstallDirs::system(component_type, system_roots)
+    } else {
+        utils::InstallDirs::user(component_type, &crate::paths::user_data_roots())
+    }
 }
 
 /// Returns the filesystem path to the KNewStuff registry file for a component type.
@@ -561,12 +728,16 @@ pub(crate) struct RegistryInstall {
 pub(crate) type RegistryIdCache = HashMap<RegistryInstall, u64>;
 
 /// The install identity an installed path names for `component_type`: its type
-/// and the normalized resolved install root, the key the id cache indexes an
-/// install by.
-fn install_key(component_type: ComponentType, installed_path: &Path) -> RegistryInstall {
+/// and the normalized install root it resolves to against the type's
+/// `install_dirs`, the key the id cache indexes an install by.
+fn install_key(
+    component_type: ComponentType,
+    installed_path: &Path,
+    install_dirs: &utils::InstallDirs,
+) -> RegistryInstall {
     RegistryInstall {
         component_type,
-        path: utils::normalize_path(&utils::resolve_component_path(installed_path.to_path_buf())),
+        path: utils::normalize_path(&install_dirs.resolve(installed_path)),
     }
 }
 
@@ -640,6 +811,7 @@ fn build_id_cache_trusting(
         } else {
             vec![user_knewstuff.join(file)]
         };
+        let install_dirs = mode_install_dirs(ct, system, system_roots);
 
         for path in registries {
             let content = match fs::read_to_string(&path) {
@@ -668,7 +840,7 @@ fn build_id_cache_trusting(
                 let Some(installed_path) = raw.first_installed_path() else {
                     continue;
                 };
-                let install = install_key(ct, &installed_path);
+                let install = install_key(ct, &installed_path, &install_dirs);
                 let Some(dir_name) = utils::extract_directory_name(&install.path) else {
                     continue;
                 };
@@ -678,9 +850,11 @@ fn build_id_cache_trusting(
                     continue;
                 }
                 // A trusted system registry records the system installs; a user
-                // registry records only what the user's own run may update.
+                // registry records only what the user's own run may update. Of
+                // two entries naming one install, the first answers, as it does
+                // for discovery and the registry writer.
                 if system || ct.registry_only() || !privilege::is_system_path(&install.path) {
-                    cache.insert(install, id);
+                    cache.entry(install).or_insert(id);
                 }
             }
         }
@@ -718,7 +892,8 @@ pub(crate) fn update_registry_after_install(update: &AvailableUpdate) -> Result<
         return Ok(());
     };
 
-    update_registry_file(&registry, update, system)
+    let install_dirs = mode_install_dirs(component.component_type, system, system_roots);
+    update_registry_file(&registry, update, system, &install_dirs)
 }
 
 /// Returns the registry file an update belongs to, and whether it is a system
@@ -769,10 +944,18 @@ pub(crate) fn read_component_version_trusting(
         return None;
     }
     let entries = read_registry_file(&registry).ok()?;
-    let wanted = install_key(component.component_type, &component.path);
+    let install_dirs =
+        mode_install_dirs(component.component_type, component.is_system, system_roots);
+    let wanted = install_key(component.component_type, &component.path, &install_dirs);
     entries
         .iter()
-        .find(|entry| install_key(component.component_type, &entry.installed_path) == wanted)
+        .find(|entry| {
+            install_key(
+                component.component_type,
+                &entry.installed_path,
+                &install_dirs,
+            ) == wanted
+        })
         .map(|entry| entry.version.clone())
 }
 
@@ -785,28 +968,42 @@ fn system_registry_target(
     trusted: fn(&Path) -> bool,
 ) -> Option<PathBuf> {
     let registry_file = component.component_type.registry_file()?;
-    let wanted = install_key(component.component_type, &component.path);
     let trusted_roots: Vec<PathBuf> = roots.iter().filter(|root| trusted(root)).cloned().collect();
+    let install_dirs = utils::InstallDirs::system(component.component_type, &trusted_roots);
+    let wanted = install_key(component.component_type, &component.path, &install_dirs);
     trusted_registries(&trusted_roots, registry_file, trusted)
         .into_iter()
         .find(|registry| {
             read_registry_file(registry).is_ok_and(|entries| {
                 entries.iter().any(|entry| {
-                    install_key(component.component_type, &entry.installed_path) == wanted
+                    install_key(
+                        component.component_type,
+                        &entry.installed_path,
+                        &install_dirs,
+                    ) == wanted
                 })
             })
         })
 }
 
-/// Writes `update`'s version into `registry`, adding its entry when absent.
+/// Writes `update`'s version into `registry`: the entry whose first
+/// `installedfile` names the install is rewritten, a line recording the
+/// install inside an entry naming another install is dropped, and an entry is
+/// appended when no entry belongs to the install.
 ///
 /// `system` selects the write path: a system registry sits in a root-owned
-/// directory, so its rewrite runs through sudo.
+/// directory, so its rewrite runs through sudo. `install_dirs` say where the
+/// component's type sits, which every `installedfile` is resolved against.
 #[expect(
     clippy::unnecessary_debug_formatting,
     reason = "the registry path is quoted as data: Display prints a newline in it raw"
 )]
-fn update_registry_file(registry: &Path, update: &AvailableUpdate, system: bool) -> Result<()> {
+fn update_registry_file(
+    registry: &Path,
+    update: &AvailableUpdate,
+    system: bool,
+    install_dirs: &utils::InstallDirs,
+) -> Result<()> {
     let component = &update.installed;
     let release_date = utils::extract_date_from_iso(&update.release_date);
 
@@ -842,6 +1039,7 @@ fn update_registry_file(registry: &Path, update: &AvailableUpdate, system: bool)
         installed_path: &component.path,
         release_date: &release_date,
         name_fallback: !system,
+        install_dirs,
     };
 
     if let Some(updated) = xml::update_entry(&content, &fields)? {
@@ -853,6 +1051,12 @@ fn update_registry_file(registry: &Path, update: &AvailableUpdate, system: bool)
         );
         return Ok(());
     }
+
+    let cleaned = xml::drop_stale_lines(&content, &fields)?;
+    let content = match cleaned {
+        Some(cleaned) => std::borrow::Cow::Owned(cleaned),
+        None => content,
+    };
 
     let entry = xml::NewEntry {
         name: &component.name,
@@ -1056,6 +1260,29 @@ mod tests {
     use super::*;
     use crate::testutil::logs::naming;
 
+    /// [`user_components`] with the run's home, config and data directories
+    /// given, so no test reads the host's.
+    fn user_components_at(
+        component_type: ComponentType,
+        entries: Vec<RegistryEntry>,
+        roots: &[PathBuf],
+        home: &str,
+        config: &str,
+        data: &str,
+    ) -> Vec<InstalledComponent> {
+        user_components_in(
+            component_type,
+            entries,
+            &utils::InstallDirs::user_between(
+                component_type,
+                roots,
+                Path::new(home),
+                Path::new(config),
+                Path::new(data),
+            ),
+        )
+    }
+
     #[test]
     fn a_registry_rewrite_replaces_the_file_through_a_rename_and_keeps_its_mode() {
         let dir = tempfile::tempdir().unwrap();
@@ -1116,8 +1343,9 @@ mod tests {
         .build();
 
         let lines = crate::testutil::logs::captured_logs_while(|| {
-            update_registry_file(&registry, &update, false).unwrap();
-            update_registry_file(&registry, &update, false).unwrap();
+            let none = utils::InstallDirs::default();
+            update_registry_file(&registry, &update, false, &none).unwrap();
+            update_registry_file(&registry, &update, false, &none).unwrap();
         });
 
         let registry = registry.display();
@@ -1128,6 +1356,189 @@ mod tests {
                 &format!("registry: updated \"{registry}\" for \"Forged\\nDEBUG g-written\""),
             ]
         );
+    }
+
+    /// The `<stuff>` entry block holding `needle`.
+    fn entry_of<'a>(registry: &'a str, needle: &str) -> &'a str {
+        registry
+            .split("<stuff")
+            .find(|entry| entry.contains(needle))
+            .unwrap_or_else(|| panic!("no entry holds {needle}: {registry}"))
+    }
+
+    /// An entry whose first `installedfile` names another install is no
+    /// update's target for this one: the update drops the line naming this
+    /// install from it, keeps the other install's record and fields, and
+    /// appends this install's own entry; the next update rewrites the
+    /// appended entry in place, through the user write.
+    #[test]
+    fn a_user_write_appends_beside_an_entry_naming_another_install_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("plasma-widgets.knsregistry");
+        fs::write(
+            &registry,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="285">
+    <name>Other</name>
+    <version>1.0</version>
+    <installedfile>/d/plasma/plasmoids/A/metadata.json</installedfile>
+    <installedfile>/d/plasma/plasmoids/B/metadata.json</installedfile>
+    <id>111</id>
+  </stuff>
+</hotnewstuffregistry>
+"#,
+        )
+        .unwrap();
+        let dirs = utils::InstallDirs::system(ComponentType::PlasmaWidget, &[PathBuf::from("/d")]);
+        let update = |version| {
+            AvailableUpdate::builder(
+                InstalledComponent::new(
+                    "B",
+                    "B",
+                    ComponentType::PlasmaWidget,
+                    PathBuf::from("/d/plasma/plasmoids/B"),
+                ),
+                777,
+                version,
+            )
+            .download_url("https://example.test/dl")
+            .build()
+        };
+
+        update_registry_file(&registry, &update("2.0"), false, &dirs).unwrap();
+        let first = fs::read_to_string(&registry).unwrap();
+        assert_eq!(first.matches("<stuff ").count(), 2, "{first}");
+        let other = entry_of(&first, "/d/plasma/plasmoids/A/metadata.json");
+        assert!(other.contains("<id>111</id>"), "{other}");
+        assert!(other.contains("<version>1.0</version>"), "{other}");
+        assert!(
+            !other.contains("/d/plasma/plasmoids/B"),
+            "the other install's entry kept this install's line: {other}"
+        );
+        let own = entry_of(&first, "/d/plasma/plasmoids/B/metadata.json");
+        assert!(own.contains("<id>777</id>"), "{own}");
+        assert!(own.contains("<version>2.0</version>"), "{own}");
+
+        update_registry_file(&registry, &update("3.0"), false, &dirs).unwrap();
+        let second = fs::read_to_string(&registry).unwrap();
+        assert_eq!(second.matches("<stuff ").count(), 2, "{second}");
+        let other = entry_of(&second, "/d/plasma/plasmoids/A/metadata.json");
+        assert!(other.contains("<id>111</id>"), "{other}");
+        assert!(other.contains("<version>1.0</version>"), "{other}");
+        let own = entry_of(&second, "/d/plasma/plasmoids/B/metadata.json");
+        assert!(own.contains("<id>777</id>"), "{own}");
+        assert!(own.contains("<version>3.0</version>"), "{own}");
+    }
+
+    /// The name fallback never answers with an entry whose first line names
+    /// another install either: the update drops the moved spelling of this
+    /// install from that entry, keeps the other install's record, and appends
+    /// this install's own entry.
+    #[test]
+    fn a_user_write_appends_beside_an_entry_naming_another_moved_install_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("plasma-widgets.knsregistry");
+        fs::write(
+            &registry,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="285">
+    <name>Other</name>
+    <version>1.0</version>
+    <installedfile>/d/plasma/plasmoids/A/metadata.json</installedfile>
+    <installedfile>/moved/plasma/plasmoids/B/metadata.json</installedfile>
+    <id>111</id>
+  </stuff>
+</hotnewstuffregistry>
+"#,
+        )
+        .unwrap();
+        let dirs = utils::InstallDirs::system(ComponentType::PlasmaWidget, &[PathBuf::from("/d")]);
+        let update = AvailableUpdate::builder(
+            InstalledComponent::new(
+                "B",
+                "B",
+                ComponentType::PlasmaWidget,
+                PathBuf::from("/d/plasma/plasmoids/B"),
+            ),
+            777,
+            "2.0",
+        )
+        .download_url("https://example.test/dl")
+        .build();
+
+        update_registry_file(&registry, &update, false, &dirs).unwrap();
+
+        let written = fs::read_to_string(&registry).unwrap();
+        assert_eq!(written.matches("<stuff ").count(), 2, "{written}");
+        let other = entry_of(&written, "/d/plasma/plasmoids/A/metadata.json");
+        assert!(other.contains("<id>111</id>"), "{other}");
+        assert!(other.contains("<version>1.0</version>"), "{other}");
+        assert!(
+            !other.contains("/moved/plasma/plasmoids/B"),
+            "the other install's entry kept this install's moved line: {other}"
+        );
+        let own = entry_of(&written, "/d/plasma/plasmoids/B");
+        assert!(own.contains("<id>777</id>"), "{own}");
+        assert!(own.contains("<version>2.0</version>"), "{own}");
+    }
+
+    /// An entry whose first line names another install loses only the line
+    /// naming this one: its first file, its fields and its `uninstalledfile`
+    /// stay, and the update appends its own entry.
+    #[test]
+    fn a_user_write_loses_only_the_other_lines_record_of_this_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("colorschemes.knsregistry");
+        fs::write(
+            &registry,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="112">
+    <name>Target</name>
+    <version>1.0</version>
+    <installedfile>/home/u/target/Target.png</installedfile>
+    <installedfile>/home/u/target/Target.colors</installedfile>
+    <uninstalledfile>/home/u/gone/Old.colors</uninstalledfile>
+    <id>222</id>
+  </stuff>
+</hotnewstuffregistry>
+"#,
+        )
+        .unwrap();
+        let none = utils::InstallDirs::default();
+        let update = AvailableUpdate::builder(
+            InstalledComponent::new(
+                "Target",
+                "Target.colors",
+                ComponentType::ColorScheme,
+                PathBuf::from("/home/u/target/replacement"),
+            ),
+            777,
+            "2.0",
+        )
+        .download_url("https://example.test/dl")
+        .build();
+
+        update_registry_file(&registry, &update, false, &none).unwrap();
+
+        let written = fs::read_to_string(&registry).unwrap();
+        assert_eq!(written.matches("<stuff ").count(), 2, "{written}");
+        let other = entry_of(&written, "/home/u/target/Target.png");
+        assert!(other.contains("<id>222</id>"), "{other}");
+        assert!(other.contains("<version>1.0</version>"), "{other}");
+        assert!(
+            other.contains("<uninstalledfile>/home/u/gone/Old.colors</uninstalledfile>"),
+            "{other}"
+        );
+        assert!(
+            !other.contains("/home/u/target/Target.colors"),
+            "the other entry kept this install's line: {other}"
+        );
+        let own = entry_of(&written, "/home/u/target/replacement");
+        assert!(own.contains("<id>777</id>"), "{own}");
+        assert!(own.contains("<version>2.0</version>"), "{own}");
     }
 
     #[test]
@@ -1158,7 +1569,14 @@ mod tests {
             },
         ];
 
-        let components = user_components(ComponentType::ColorScheme, entries, &[root]);
+        let components = user_components_at(
+            ComponentType::ColorScheme,
+            entries,
+            &[root],
+            "/h",
+            "/c",
+            "/d",
+        );
 
         assert_eq!(components.len(), 1, "{components:?}");
         assert_eq!(components[0].name, "Good");
@@ -1186,9 +1604,1089 @@ mod tests {
             })
             .collect();
 
-        let components = user_components(ComponentType::ColorScheme, entries, &[root]);
+        let components = user_components_at(
+            ComponentType::ColorScheme,
+            entries,
+            &[root],
+            "/h",
+            "/c",
+            "/d",
+        );
 
         assert!(components.is_empty(), "{components:?}");
+    }
+
+    /// A run root holds components; a registry entry naming one is no
+    /// component, so no update backs a root up or replaces it.
+    #[test]
+    fn a_user_registry_entry_naming_a_run_root_is_not_a_component() {
+        let root = PathBuf::from("/r");
+        let entries = ["Bare g-root", "Star g-root"]
+            .into_iter()
+            .map(|name| RegistryEntry {
+                name: name.to_string(),
+                version: "1.0".to_string(),
+                installed_path: root.clone(),
+                release_date: String::new(),
+            })
+            .collect();
+        let mut components = Vec::new();
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            components = user_components_at(
+                ComponentType::Wallpaper,
+                entries,
+                std::slice::from_ref(&root),
+                "/h",
+                "/c",
+                "/d",
+            );
+        });
+
+        assert!(components.is_empty(), "{components:?}");
+        let expected = [
+            "registry: ignoring Wallpaper entry \"Bare g-root\": \"/r\" names a top-level folder, not one component",
+            "registry: ignoring Wallpaper entry \"Star g-root\": \"/r\" names a top-level folder, not one component",
+        ];
+        assert_eq!(
+            naming(&lines, "g-root")
+                .into_iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    /// A type's install directory holds the type's components: a registry
+    /// entry naming it is no component, so no update backs it up or replaces
+    /// what it holds. The root is a tempdir, so no host directory can be
+    /// mistaken for it in `install_dirs`.
+    #[test]
+    fn a_user_registry_entry_naming_an_install_directory_is_not_a_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let wallpapers = root.join("wallpapers");
+        let dot = root.join("./wallpapers");
+        let entries = [
+            ("Bare g-type", wallpapers.clone()),
+            ("Dot g-type", dot.clone()),
+        ]
+        .into_iter()
+        .map(|(name, installed_path)| RegistryEntry {
+            name: name.to_string(),
+            version: "1.0".to_string(),
+            installed_path,
+            release_date: String::new(),
+        })
+        .collect();
+        let mut components = Vec::new();
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            components = user_components_at(
+                ComponentType::Wallpaper,
+                entries,
+                std::slice::from_ref(&root),
+                "/h",
+                "/c",
+                "/d",
+            );
+        });
+
+        assert!(components.is_empty(), "{components:?}");
+        let expected = [
+            format!(
+                "registry: ignoring Wallpaper entry \"Bare g-type\": {wallpapers:?} names a top-level folder, not one component"
+            ),
+            format!(
+                "registry: ignoring Wallpaper entry \"Dot g-type\": {dot:?} names a top-level folder, not one component"
+            ),
+        ];
+        assert_eq!(
+            naming(&lines, "g-type\"")
+                .into_iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    /// A directory above a type's install directory is no component either:
+    /// the canonical system directory below a root that holds it is where the
+    /// type installs, so the root's `/usr/share` is not a component.
+    #[test]
+    fn a_user_registry_entry_naming_a_directory_above_an_install_directory_is_not_a_component() {
+        let root = PathBuf::from("/usr");
+        let entries = vec![RegistryEntry {
+            name: "Above g-above".to_string(),
+            version: "1.0".to_string(),
+            installed_path: PathBuf::from("/usr/share"),
+            release_date: String::new(),
+        }];
+        let mut components = Vec::new();
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            components = user_components_at(
+                ComponentType::Wallpaper,
+                entries,
+                std::slice::from_ref(&root),
+                "/h",
+                "/c",
+                "/d",
+            );
+        });
+
+        assert!(components.is_empty(), "{components:?}");
+        assert_eq!(
+            naming(&lines, "g-above")
+                .into_iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "registry: ignoring Wallpaper entry \"Above g-above\": \"/usr/share\" names a top-level folder, not one component"
+            ]
+        );
+    }
+
+    /// Another type's install folder that is a direct child of this type's
+    /// folder is no component: with the data home at the home directory's
+    /// legacy `.icons`, every type's folder under it is a direct child of this
+    /// type's folder, and none may be read as a component.
+    #[test]
+    fn another_types_install_folder_inside_this_types_folder_is_not_a_component() {
+        let roots = [
+            PathBuf::from("/x/h/.icons"),
+            PathBuf::from("/x/c"),
+            PathBuf::from("/x/h"),
+        ];
+        let entry = |name: &str, path: &str| RegistryEntry {
+            name: name.to_string(),
+            version: "1.0".to_string(),
+            installed_path: PathBuf::from(path),
+            release_date: String::new(),
+        };
+        let mut cursor = Vec::new();
+        let mut icons = Vec::new();
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            cursor = user_components_at(
+                ComponentType::CursorTheme,
+                vec![
+                    entry("Wallpapers g-nesteduser", "/x/h/.icons/wallpapers"),
+                    entry("Own folder g-nesteduser", "/x/h/.icons/icons"),
+                    entry("True g-nesteduser", "/x/h/.icons/C"),
+                ],
+                &roots,
+                "/x/h",
+                "/x/c",
+                "/x/h/.icons",
+            );
+            icons = user_components_at(
+                ComponentType::IconTheme,
+                vec![
+                    entry("Wallpapers (icon) g-nesteduser", "/x/h/.icons/wallpapers"),
+                    entry("Own folder (icon) g-nesteduser", "/x/h/.icons/icons"),
+                ],
+                &roots,
+                "/x/h",
+                "/x/c",
+                "/x/h/.icons",
+            );
+        });
+
+        assert_eq!(
+            cursor
+                .iter()
+                .map(|component| component.path.clone())
+                .collect::<Vec<_>>(),
+            [PathBuf::from("/x/h/.icons/C")],
+            "the true component was refused"
+        );
+        assert!(icons.is_empty(), "{icons:?}");
+        let expected = [
+            "registry: ignoring Cursor Theme entry \"Wallpapers g-nesteduser\": \"/x/h/.icons/wallpapers\" names a top-level folder, not one component",
+            "registry: ignoring Cursor Theme entry \"Own folder g-nesteduser\": \"/x/h/.icons/icons\" names a top-level folder, not one component",
+            "registry: ignoring Icon Theme entry \"Wallpapers (icon) g-nesteduser\": \"/x/h/.icons/wallpapers\" names a top-level folder, not one component",
+            "registry: ignoring Icon Theme entry \"Own folder (icon) g-nesteduser\": \"/x/h/.icons/icons\" names a top-level folder, not one component",
+        ];
+        assert_eq!(
+            naming(&lines, "g-nesteduser")
+                .into_iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    /// The system arm's member: a trusted root that is itself one root's type
+    /// folder holds its own type folders, and another type's folder inside this
+    /// type's folder is no component even as a direct child of it.
+    #[test]
+    fn another_types_install_folder_inside_this_types_folder_is_not_a_component_on_the_system_arm()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let folder = root.join("wallpapers");
+        let stuff = |name: &str, path: &Path| {
+            format!(
+                "  <stuff category=\"299\">\n    <name>{name}</name>\n    <version>1.0</version>\n    <installedfile>{}</installedfile>\n  </stuff>\n",
+                path.display()
+            )
+        };
+        fs::create_dir_all(root.join("knewstuff3")).unwrap();
+        fs::write(
+            root.join("knewstuff3/wallpaper.knsregistry"),
+            "<hotnewstuffregistry></hotnewstuffregistry>",
+        )
+        .unwrap();
+        let registry_dir = folder.join("knewstuff3");
+        fs::create_dir_all(&registry_dir).unwrap();
+        fs::write(
+            registry_dir.join("wallpaper.knsregistry"),
+            format!(
+                "<hotnewstuffregistry>\n{}{}{}</hotnewstuffregistry>\n",
+                stuff("Icons g-nestedsystem", &folder.join("icons")),
+                stuff("Schemes g-nestedsystem", &folder.join("color-schemes")),
+                stuff("True g-nestedsystem", &folder.join("F")),
+            ),
+        )
+        .unwrap();
+        let mut components = Vec::new();
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            components = scan_system_components_trusting(
+                ComponentType::Wallpaper,
+                &[root.clone(), folder.clone()],
+                |_| true,
+            )
+            .unwrap();
+        });
+
+        assert_eq!(
+            components
+                .iter()
+                .map(|component| component.path.clone())
+                .collect::<Vec<_>>(),
+            [folder.join("F")],
+            "the true component was refused"
+        );
+        assert_eq!(
+            naming(&lines, "g-nestedsystem")
+                .into_iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                &format!(
+                    "registry: ignoring Wallpaper system entry \"Icons g-nestedsystem\": {:?} names a top-level folder, not one component",
+                    folder.join("icons")
+                ),
+                &format!(
+                    "registry: ignoring Wallpaper system entry \"Schemes g-nestedsystem\": {:?} names a top-level folder, not one component",
+                    folder.join("color-schemes")
+                ),
+            ]
+        );
+    }
+
+    /// A user data directory at or above the type's canonical system folder
+    /// (`XDG_DATA_HOME=/usr`) makes that folder an install folder of the run:
+    /// its direct child is a component, never a path inside a data directory
+    /// that misses an install folder.
+    #[test]
+    fn a_user_data_root_above_the_system_folder_holds_the_canonical_install_folder() {
+        let root = PathBuf::from("/usr");
+        let folder = PathBuf::from("/usr/share/wallpapers/F");
+        let entries = vec![RegistryEntry {
+            name: "Canonical g-data-usr".to_string(),
+            version: "1.0".to_string(),
+            installed_path: folder.clone(),
+            release_date: String::new(),
+        }];
+        let mut components = Vec::new();
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            components = user_components_at(
+                ComponentType::Wallpaper,
+                entries,
+                &[root],
+                "/h",
+                "/c",
+                "/usr",
+            );
+        });
+
+        assert_eq!(components.len(), 1, "{components:?} {lines:?}");
+        assert_eq!(components[0].path, folder);
+        assert!(naming(&lines, "g-data-usr").is_empty(), "{lines:?}");
+    }
+
+    /// The same with the home directory itself as the data root
+    /// (`HOME=XDG_DATA_HOME=/usr`).
+    #[test]
+    fn a_home_that_is_the_data_root_above_the_system_folder_holds_the_canonical_install_folder() {
+        let root = PathBuf::from("/usr");
+        let folder = PathBuf::from("/usr/share/wallpapers/F");
+        let entries = vec![RegistryEntry {
+            name: "Canonical g-home-usr".to_string(),
+            version: "1.0".to_string(),
+            installed_path: folder.clone(),
+            release_date: String::new(),
+        }];
+        let mut components = Vec::new();
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            components = user_components_at(
+                ComponentType::Wallpaper,
+                entries,
+                &[root],
+                "/usr",
+                "/usr/.config",
+                "/usr",
+            );
+        });
+
+        assert_eq!(components.len(), 1, "{components:?} {lines:?}");
+        assert_eq!(components[0].path, folder);
+        assert!(naming(&lines, "g-home-usr").is_empty(), "{lines:?}");
+    }
+
+    /// A path inside a data directory that is no direct child of one of the
+    /// type's install folders is no component: a metadata file inside a
+    /// package, and a child of another type's folder, each name no component
+    /// and draw the line saying so, never the top-level line, whose words are
+    /// false for them.
+    #[test]
+    fn a_user_registry_entry_not_directly_inside_a_type_install_folder_is_not_a_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let package = root.join("wallpapers/F/contents/metadata.json");
+        let icon = root.join("icons/X");
+        fs::create_dir_all(package.parent().unwrap()).unwrap();
+        fs::write(&package, "{}").unwrap();
+        fs::create_dir_all(&icon).unwrap();
+        let entries = [
+            ("Package g-inside-user", package.clone()),
+            ("Icon g-inside-user", icon.clone()),
+        ]
+        .into_iter()
+        .map(|(name, installed_path)| RegistryEntry {
+            name: name.to_string(),
+            version: "1.0".to_string(),
+            installed_path,
+            release_date: String::new(),
+        })
+        .collect();
+        let mut components = Vec::new();
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            components = user_components_at(
+                ComponentType::Wallpaper,
+                entries,
+                std::slice::from_ref(&root),
+                "/h",
+                "/c",
+                "/d",
+            );
+        });
+
+        assert!(components.is_empty(), "{components:?}");
+        let expected = [
+            format!(
+                "registry: ignoring Wallpaper entry \"Package g-inside-user\": {package:?} is not directly inside any Wallpaper install folder"
+            ),
+            format!(
+                "registry: ignoring Wallpaper entry \"Icon g-inside-user\": {icon:?} is not directly inside any Wallpaper install folder"
+            ),
+        ];
+        assert_eq!(
+            naming(&lines, "g-inside-user")
+                .into_iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    /// A user run whose data, config and home directories are `/x/d`, `/x/c`
+    /// and `/x/h` reads each registry path one way: a root, a data directory,
+    /// an install folder of any type or a folder above one names a top-level
+    /// folder; a direct child of one of the type's install folders is a
+    /// component; a path in none of the data directories (the data home and
+    /// the home directory's `.icons`) is outside them; any other path in one
+    /// is not directly inside an install folder. A path holding a `..` step is
+    /// outside whatever it folds to, since it can lead out of any directory it
+    /// seems to sit in, and a path that is not absolute is outside too.
+    #[test]
+    fn each_user_registry_path_is_a_component_top_level_or_outside() {
+        let roots = [
+            PathBuf::from("/x/d"),
+            PathBuf::from("/x/c"),
+            PathBuf::from("/x/h"),
+        ];
+        let verdict = |component_type: ComponentType, path: &str| {
+            let dirs = utils::InstallDirs::user_between(
+                component_type,
+                &roots,
+                Path::new("/x/h"),
+                Path::new("/x/c"),
+                Path::new("/x/d"),
+            );
+            match admit(Path::new(path), &dirs) {
+                Ok(_) => "component",
+                Err(Refused::Outside(_)) => "outside",
+                Err(Refused::TopLevel(_)) => "top-level",
+                Err(Refused::NotChild(_)) => "not-child",
+                Err(Refused::Sibling) => "sibling",
+                Err(Refused::Nameless) => "nameless",
+            }
+        };
+        let (wallpaper, cursor, scheme) = (
+            ComponentType::Wallpaper,
+            ComponentType::CursorTheme,
+            ComponentType::ColorScheme,
+        );
+        let cases = [
+            (wallpaper, "/x/h", "top-level"),
+            (wallpaper, "/x/c", "top-level"),
+            (wallpaper, "/x/d", "top-level"),
+            (wallpaper, "/x", "top-level"),
+            (wallpaper, "/", "top-level"),
+            (wallpaper, "/x/d/wallpapers", "top-level"),
+            (wallpaper, "/x/h/.icons", "top-level"),
+            (cursor, "/x/h/.icons", "top-level"),
+            (wallpaper, "/x/d/wallpapers/F", "component"),
+            (wallpaper, "/x/d/wallpapers/F/metadata.json", "component"),
+            (cursor, "/x/h/.icons/C", "component"),
+            (scheme, "/x/h/dataA/color-schemes/S.colors", "outside"),
+            (wallpaper, "/x/h/wallpapers/metadata.json", "outside"),
+            (wallpaper, "/x/h/wallpapers", "outside"),
+            (scheme, "/x/c/kdeglobals", "outside"),
+            (scheme, "/y/S.colors", "outside"),
+            (scheme, "/x/d/color-schemes/../../h/S.colors", "outside"),
+            (wallpaper, ".", "outside"),
+            (wallpaper, "./", "outside"),
+            (wallpaper, "./*", "outside"),
+            (wallpaper, "/x/d/wallpapers/..", "outside"),
+            (wallpaper, "/x/d/wallpapers/x/..", "outside"),
+            (wallpaper, "/x/d/icons/../wallpapers/F/contents", "outside"),
+            (scheme, "/x/d/icons/../color-schemes/S.colors", "outside"),
+            (
+                wallpaper,
+                "/x/d/wallpapers/F/contents/metadata.json",
+                "not-child",
+            ),
+            (wallpaper, "/x/d/icons/X", "not-child"),
+            (wallpaper, "/x/h/.icons/X", "not-child"),
+        ];
+        let wrong: Vec<(ComponentType, &str, &str, &str)> = cases
+            .into_iter()
+            .map(|(component_type, path, expected)| {
+                (
+                    component_type,
+                    path,
+                    expected,
+                    verdict(component_type, path),
+                )
+            })
+            .filter(|(.., expected, got)| expected != got)
+            .collect();
+        assert_eq!(wrong, Vec::new(), "(type, path, expected, got)");
+    }
+
+    /// A registry path that is not absolute names no component and is never a
+    /// top-level folder: `.` folds to the empty path, which every directory
+    /// "starts with", so the top-level arm would print for it while its words
+    /// are false.
+    #[test]
+    fn a_relative_registry_entry_is_outside_not_a_top_level_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let entry = |name: &str, path: &str| RegistryEntry {
+            name: name.to_string(),
+            version: "1.0".to_string(),
+            installed_path: PathBuf::from(path),
+            release_date: String::new(),
+        };
+        let mut components = Vec::new();
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            components = user_components_at(
+                ComponentType::Wallpaper,
+                vec![
+                    entry("Dot g-relativeuser", "."),
+                    entry("Dot slash g-relativeuser", "./"),
+                    entry("Dot star g-relativeuser", "./*"),
+                ],
+                std::slice::from_ref(&root),
+                "/h",
+                "/c",
+                "/d",
+            );
+        });
+
+        assert!(components.is_empty(), "{components:?}");
+        assert_eq!(
+            naming(&lines, "g-relativeuser")
+                .into_iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "registry: ignoring Wallpaper entry \"Dot g-relativeuser\": \".\" is outside the user data directories",
+                "registry: ignoring Wallpaper entry \"Dot slash g-relativeuser\": \"./\" is outside the user data directories",
+                "registry: ignoring Wallpaper entry \"Dot star g-relativeuser\": \"./*\" is outside the user data directories",
+            ]
+        );
+    }
+
+    /// The system arm of the relative-path class: same verdicts, the system
+    /// arm's wording. `./*` reaches the scan as `.`: the reader drops a
+    /// trailing `/*`.
+    #[test]
+    fn a_relative_system_registry_entry_is_outside_not_a_top_level_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("system");
+        let registry_dir = root.join("knewstuff3");
+        fs::create_dir_all(&registry_dir).unwrap();
+        let stuff = |name: &str, path: &str| {
+            format!(
+                "  <stuff category=\"299\">\n    <name>{name}</name>\n    <version>1.0</version>\n    <installedfile>{path}</installedfile>\n  </stuff>\n"
+            )
+        };
+        fs::write(
+            registry_dir.join("wallpaper.knsregistry"),
+            format!(
+                "<hotnewstuffregistry>\n{}{}{}</hotnewstuffregistry>\n",
+                stuff("Dot g-relativesystem", "."),
+                stuff("Dot slash g-relativesystem", "./"),
+                stuff("Dot star g-relativesystem", "./*"),
+            ),
+        )
+        .unwrap();
+        let mut components = Vec::new();
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            components = scan_system_components_trusting(
+                ComponentType::Wallpaper,
+                std::slice::from_ref(&root),
+                |_| true,
+            )
+            .unwrap();
+        });
+
+        assert!(components.is_empty(), "{components:?}");
+        assert_eq!(
+            naming(&lines, "g-relativesystem")
+                .into_iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "registry: ignoring Wallpaper system entry \"Dot g-relativesystem\": \".\" is outside the system data directories",
+                "registry: ignoring Wallpaper system entry \"Dot slash g-relativesystem\": \"./\" is outside the system data directories",
+                "registry: ignoring Wallpaper system entry \"Dot star g-relativesystem\": \".\" is outside the system data directories",
+            ]
+        );
+    }
+
+    /// A system registry entry naming a folder above the run's root, outside
+    /// every root, names a top-level folder; one in no root and above none is
+    /// outside the system data directories; one that folds onto a component
+    /// through a `..` step is outside whatever it folds to.
+    #[test]
+    fn a_system_registry_entry_above_a_root_names_a_top_level_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("system");
+        let registry_dir = root.join("knewstuff3");
+        fs::create_dir_all(&registry_dir).unwrap();
+        let elsewhere = dir.path().join("elsewhere/wallpapers/W");
+        let dodger = root.join("wallpapers/../wallpapers/F");
+        let stuff = |name: &str, path: &Path| {
+            format!(
+                "  <stuff category=\"299\">\n    <name>{name}</name>\n    <version>1.0</version>\n    <installedfile>{}</installedfile>\n  </stuff>\n",
+                path.display()
+            )
+        };
+        fs::write(
+            registry_dir.join("wallpaper.knsregistry"),
+            format!(
+                "<hotnewstuffregistry>\n{}{}{}</hotnewstuffregistry>\n",
+                stuff("Above g-sysclass", dir.path()),
+                stuff("Away g-sysclass", &elsewhere),
+                stuff("Dodger g-sysclass", &dodger),
+            ),
+        )
+        .unwrap();
+        let mut components = Vec::new();
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            components = scan_system_components_trusting(
+                ComponentType::Wallpaper,
+                std::slice::from_ref(&root),
+                |_| true,
+            )
+            .unwrap();
+        });
+
+        assert!(components.is_empty(), "{components:?}");
+        assert_eq!(
+            naming(&lines, "g-sysclass"),
+            [
+                &format!(
+                    "registry: ignoring Wallpaper system entry \"Above g-sysclass\": {:?} names a top-level folder, not one component",
+                    dir.path()
+                ),
+                &format!(
+                    "registry: ignoring Wallpaper system entry \"Away g-sysclass\": {elsewhere:?} is outside the system data directories"
+                ),
+                &format!(
+                    "registry: ignoring Wallpaper system entry \"Dodger g-sysclass\": {dodger:?} is outside the system data directories"
+                ),
+            ]
+        );
+    }
+
+    /// Every folder below `root` that some type installs its components
+    /// straight into, and each folder above one: each `.knsrc` `TargetDir`, the
+    /// KPackage roots, and the SDDM and system icon directories.
+    fn every_type_folder(root: &Path) -> Vec<PathBuf> {
+        [
+            "plasma",
+            "plasma/plasmoids",
+            "plasma/wallpapers",
+            "plasma/look-and-feel",
+            "plasma/desktoptheme",
+            "plasma/comics",
+            "kwin",
+            "kwin/effects",
+            "kwin/scripts",
+            "kwin/tabbox",
+            "aurorae",
+            "aurorae/themes",
+            "color-schemes",
+            "sddm",
+            "sddm/themes",
+            "icons",
+            "wallpapers",
+        ]
+        .into_iter()
+        .map(|folder| root.join(folder))
+        .collect()
+    }
+
+    /// The warning a registry entry naming `folder` draws.
+    fn top_level_line(arm: &str, name: &str, folder: &Path) -> String {
+        format!(
+            "registry: ignoring {arm} {name:?}: {folder:?} names a top-level folder, not one component"
+        )
+    }
+
+    /// No type's install folder, nor a folder above one, is a component of
+    /// any type, its own or another's: only a direct child of one of the
+    /// entry's own type's install folders is. Each type's user registry names
+    /// every type's folder.
+    #[test]
+    fn no_install_folder_of_any_type_is_a_component_in_a_user_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let folders = every_type_folder(&root);
+        for &component_type in ComponentType::all() {
+            let name = format!("{component_type} g-every-user");
+            let entries = folders
+                .iter()
+                .map(|folder| RegistryEntry {
+                    name: name.clone(),
+                    version: "1.0".to_string(),
+                    installed_path: folder.clone(),
+                    release_date: String::new(),
+                })
+                .collect();
+            let mut components = Vec::new();
+            let lines = crate::testutil::logs::captured_logs_while(|| {
+                components = user_components_at(
+                    component_type,
+                    entries,
+                    std::slice::from_ref(&root),
+                    "/h",
+                    "/c",
+                    "/d",
+                );
+            });
+
+            assert!(components.is_empty(), "{component_type}: {components:?}");
+            let arm = format!("{component_type} entry");
+            let expected: Vec<String> = folders
+                .iter()
+                .map(|folder| top_level_line(&arm, &name, folder))
+                .collect();
+            assert_eq!(
+                naming(&lines, &format!("{name:?}")),
+                expected.iter().collect::<Vec<_>>(),
+                "{component_type}"
+            );
+        }
+    }
+
+    /// The same for each type's trusted system registry.
+    #[test]
+    fn no_install_folder_of_any_type_is_a_component_in_a_system_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("system");
+        let registry_dir = root.join("knewstuff3");
+        fs::create_dir_all(&registry_dir).unwrap();
+        let folders = every_type_folder(&root);
+        for &component_type in ComponentType::all() {
+            let name = format!("{component_type} g-every-system");
+            let stuff: String = folders
+                .iter()
+                .map(|folder| {
+                    format!(
+                        "  <stuff category=\"1\">\n    <name>{name}</name>\n    <version>1.0</version>\n    <installedfile>{}</installedfile>\n  </stuff>\n",
+                        folder.display()
+                    )
+                })
+                .collect();
+            let file = component_type.registry_file().unwrap();
+            fs::write(
+                registry_dir.join(file),
+                format!("<hotnewstuffregistry>\n{stuff}</hotnewstuffregistry>\n"),
+            )
+            .unwrap();
+            let mut components = Vec::new();
+            let lines = crate::testutil::logs::captured_logs_while(|| {
+                components = scan_system_components_trusting(
+                    component_type,
+                    std::slice::from_ref(&root),
+                    |_| true,
+                )
+                .unwrap();
+            });
+
+            assert!(components.is_empty(), "{component_type}: {components:?}");
+            let arm = format!("{component_type} system entry");
+            let expected: Vec<String> = folders
+                .iter()
+                .map(|folder| top_level_line(&arm, &name, folder))
+                .collect();
+            assert_eq!(
+                naming(&lines, &format!("{name:?}")),
+                expected.iter().collect::<Vec<_>>(),
+                "{component_type}"
+            );
+        }
+    }
+
+    /// Two user entries naming one wallpaper folder, in two spellings, are one
+    /// component: the first entry's.
+    #[test]
+    fn two_user_entries_for_one_install_are_one_component_the_first() {
+        let root = PathBuf::from("/d");
+        let folder = root.join("wallpapers/F");
+        let entry = |name: &str, version: &str, installed_path: PathBuf| RegistryEntry {
+            name: name.to_string(),
+            version: version.to_string(),
+            installed_path,
+            release_date: String::new(),
+        };
+        let entries = vec![
+            entry("First", "1.0", folder.join("metadata.json")),
+            entry("Second", "0.9", folder.clone()),
+            entry("Third", "0.8", folder.join("metadata.json/metadata.json")),
+        ];
+
+        let components =
+            user_components_at(ComponentType::Wallpaper, entries, &[root], "/h", "/c", "/d");
+
+        assert_eq!(
+            components
+                .iter()
+                .map(|c| (c.name.as_str(), c.version.as_str(), c.path.as_path()))
+                .collect::<Vec<_>>(),
+            [("First", "1.0", folder.as_path())]
+        );
+    }
+
+    /// A `--system` wallpaper entry resolves as a user one does: a deep
+    /// metadata spelling to its folder, a lone file named `metadata.json` in
+    /// the wallpapers directory to that file.
+    #[test]
+    fn a_system_wallpaper_entry_resolves_against_the_system_wallpapers_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = dir.path().join("system");
+        let wallpapers = system.join("wallpapers");
+        let folder = wallpapers.join("F");
+        let lone = wallpapers.join("metadata.json");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(&lone, "png").unwrap();
+        let registry_dir = system.join("knewstuff3");
+        fs::create_dir_all(&registry_dir).unwrap();
+        fs::write(
+            registry_dir.join("wallpaper.knsregistry"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="299">
+    <name>Folder</name>
+    <version>1.0</version>
+    <installedfile>{folder}/metadata.json/metadata.json/metadata.json</installedfile>
+    <id>51</id>
+  </stuff>
+  <stuff category="299">
+    <name>Lone</name>
+    <version>1.0</version>
+    <installedfile>{lone}</installedfile>
+    <id>52</id>
+  </stuff>
+</hotnewstuffregistry>
+"#,
+                folder = folder.display(),
+                lone = lone.display(),
+            ),
+        )
+        .unwrap();
+
+        let components = scan_system_components_trusting(
+            ComponentType::Wallpaper,
+            std::slice::from_ref(&system),
+            |_| true,
+        )
+        .unwrap();
+
+        assert_eq!(
+            components
+                .iter()
+                .map(|c| (c.name.as_str(), c.directory_name.as_str(), c.path.as_path()))
+                .collect::<Vec<_>>(),
+            [
+                ("Folder", "F", folder.as_path()),
+                ("Lone", "metadata.json", lone.as_path()),
+            ]
+        );
+    }
+
+    /// A system registry entry naming the run's root is no component: a root
+    /// holds components and is never one, so no update backs it up or replaces
+    /// it.
+    #[test]
+    fn a_system_registry_entry_naming_a_run_root_is_not_a_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("system");
+        let registry_dir = root.join("knewstuff3");
+        fs::create_dir_all(&registry_dir).unwrap();
+        fs::write(
+            registry_dir.join("wallpaper.knsregistry"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="299">
+    <name>Root g-system</name>
+    <version>1.0</version>
+    <installedfile>{}</installedfile>
+    <id>61</id>
+  </stuff>
+</hotnewstuffregistry>
+"#,
+                root.display()
+            ),
+        )
+        .unwrap();
+        let mut components = Vec::new();
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            components = scan_system_components_trusting(
+                ComponentType::Wallpaper,
+                std::slice::from_ref(&root),
+                |_| true,
+            )
+            .unwrap();
+        });
+
+        assert!(components.is_empty(), "{components:?}");
+        assert_eq!(
+            naming(&lines, "g-system"),
+            [&format!(
+                "registry: ignoring Wallpaper system entry \"Root g-system\": \"{}\" names a top-level folder, not one component",
+                root.display()
+            )]
+        );
+    }
+
+    /// A system registry entry naming the type's install directory is no
+    /// component either: an update would back up and replace every wallpaper
+    /// in it.
+    #[test]
+    fn a_system_registry_entry_naming_an_install_directory_is_not_a_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("system");
+        let wallpapers = root.join("wallpapers");
+        fs::create_dir_all(&wallpapers).unwrap();
+        let registry_dir = root.join("knewstuff3");
+        fs::create_dir_all(&registry_dir).unwrap();
+        fs::write(
+            registry_dir.join("wallpaper.knsregistry"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="299">
+    <name>Root g-type-system</name>
+    <version>1.0</version>
+    <installedfile>{}</installedfile>
+    <id>62</id>
+  </stuff>
+</hotnewstuffregistry>
+"#,
+                wallpapers.display()
+            ),
+        )
+        .unwrap();
+        let mut components = Vec::new();
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            components = scan_system_components_trusting(
+                ComponentType::Wallpaper,
+                std::slice::from_ref(&root),
+                |_| true,
+            )
+            .unwrap();
+        });
+
+        assert!(components.is_empty(), "{components:?}");
+        assert_eq!(
+            naming(&lines, "g-type-system"),
+            [&format!(
+                "registry: ignoring Wallpaper system entry \"Root g-type-system\": \"{}\" names a top-level folder, not one component",
+                wallpapers.display()
+            )]
+        );
+    }
+
+    /// The system arm's version: an entry inside a data directory that is no
+    /// direct child of one of the type's install folders is no component and
+    /// draws the same line with the system wording.
+    #[test]
+    fn a_system_registry_entry_not_directly_inside_a_type_install_folder_is_not_a_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("system");
+        let package = root.join("wallpapers/F/contents/metadata.json");
+        let icon = root.join("icons/X");
+        fs::create_dir_all(package.parent().unwrap()).unwrap();
+        fs::write(&package, "{}").unwrap();
+        fs::create_dir_all(&icon).unwrap();
+        let registry_dir = root.join("knewstuff3");
+        fs::create_dir_all(&registry_dir).unwrap();
+        let stuff = |name: &str, path: &Path| {
+            format!(
+                "  <stuff category=\"299\">\n    <name>{name}</name>\n    <version>1.0</version>\n    <installedfile>{}</installedfile>\n  </stuff>\n",
+                path.display()
+            )
+        };
+        fs::write(
+            registry_dir.join("wallpaper.knsregistry"),
+            format!(
+                "<hotnewstuffregistry>\n{}{}</hotnewstuffregistry>\n",
+                stuff("Package g-inside-system", &package),
+                stuff("Icon g-inside-system", &icon),
+            ),
+        )
+        .unwrap();
+        let mut components = Vec::new();
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            components = scan_system_components_trusting(
+                ComponentType::Wallpaper,
+                std::slice::from_ref(&root),
+                |_| true,
+            )
+            .unwrap();
+        });
+
+        assert!(components.is_empty(), "{components:?}");
+        assert_eq!(
+            naming(&lines, "g-inside-system"),
+            [
+                &format!(
+                    "registry: ignoring Wallpaper system entry \"Package g-inside-system\": {package:?} is not directly inside any Wallpaper install folder"
+                ),
+                &format!(
+                    "registry: ignoring Wallpaper system entry \"Icon g-inside-system\": {icon:?} is not directly inside any Wallpaper install folder"
+                ),
+            ]
+        );
+    }
+
+    /// A system root spelled with a parent segment finds its components as the
+    /// normalized spelling does: containment is judged on normalized roots.
+    #[test]
+    fn a_system_root_spelled_with_a_parent_segment_finds_its_components() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("system");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let spelled = root.join("sub/..");
+        let registry_dir = root.join("knewstuff3");
+        fs::create_dir_all(&registry_dir).unwrap();
+        let folder = root.join("wallpapers/F");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            registry_dir.join("wallpaper.knsregistry"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="299">
+    <name>F</name>
+    <version>1.0</version>
+    <installedfile>{}/metadata.json</installedfile>
+    <id>51</id>
+  </stuff>
+</hotnewstuffregistry>
+"#,
+                folder.display()
+            ),
+        )
+        .unwrap();
+
+        let components = scan_system_components_trusting(
+            ComponentType::Wallpaper,
+            std::slice::from_ref(&spelled),
+            |_| true,
+        )
+        .unwrap();
+
+        assert_eq!(
+            components
+                .iter()
+                .map(|c| c.path.clone())
+                .collect::<Vec<_>>(),
+            [folder]
+        );
+    }
+
+    /// Of two entries naming one install, the store id cache keeps the first
+    /// entry's id, the entry discovery lists and the writer rewrites.
+    #[test]
+    fn of_two_entries_for_one_install_the_store_id_cache_keeps_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("system");
+        let registry_dir = root.join("knewstuff3");
+        fs::create_dir_all(&registry_dir).unwrap();
+        fs::write(
+            registry_dir.join("wallpaper.knsregistry"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="299">
+    <name>F</name>
+    <installedfile>/usr/share/wallpapers/F/*</installedfile>
+    <id>111</id>
+  </stuff>
+  <stuff category="299">
+    <name>F</name>
+    <installedfile>/usr/share/wallpapers/F/metadata.json</installedfile>
+    <id>222</id>
+  </stuff>
+</hotnewstuffregistry>
+"#,
+        )
+        .unwrap();
+
+        let cache = build_id_cache_trusting(
+            true,
+            &dir.path().join("user"),
+            std::slice::from_ref(&root),
+            |_| true,
+        );
+
+        assert_eq!(
+            cache,
+            HashMap::from([(
+                RegistryInstall {
+                    component_type: ComponentType::Wallpaper,
+                    path: PathBuf::from("/usr/share/wallpapers/F"),
+                },
+                111
+            )])
+        );
     }
 
     /// A registry that is not there, or whose path runs through a regular
@@ -1199,7 +2697,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let component = root.join("color-schemes/S.colors");
-        let valid = root.join("valid.knsregistry");
+        let valid = root.join("colorschemes.knsregistry");
         fs::write(
             &valid,
             format!(
@@ -1223,7 +2721,8 @@ mod tests {
             closed.clone(),
         ];
 
-        let registered = registered_in(&registries, &[root.to_path_buf()]);
+        let registered =
+            registered_in(&registries, &[root.to_path_buf()], utils::InstallDirs::user);
         fs::set_permissions(&closed, fs::Permissions::from_mode(0o644)).unwrap();
 
         assert_eq!(registered.paths, [component]);
@@ -1519,9 +3018,69 @@ mod tests {
             .join("n".repeat(300))
             .join("colorschemes.knsregistry");
 
-        let registered = registered_in(&[registry], &[dir.path().to_path_buf()]);
+        let registered = registered_in(
+            &[registry],
+            &[dir.path().to_path_buf()],
+            utils::InstallDirs::user,
+        );
 
         assert_eq!(registered.paths, Vec::<PathBuf>::new());
+        assert_eq!(registered.unread, Vec::<UnreadRegistry>::new());
+    }
+
+    /// Writes `installed` as the `installedfile` of one registry entry each
+    /// into `dir/knewstuff3/file`.
+    fn write_registry_entries(dir: &Path, file: &str, installed: &[&Path]) {
+        let registry_dir = dir.join("knewstuff3");
+        fs::create_dir_all(&registry_dir).unwrap();
+        let stuff: String = installed
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                format!(
+                    "  <stuff category=\"112\">\n    <name>E{index}</name>\n    <version>1.0</version>\n    <installedfile>{}</installedfile>\n    <id>{}</id>\n    <status>installed</status>\n  </stuff>\n",
+                    path.display(),
+                    index + 1,
+                )
+            })
+            .collect();
+        fs::write(
+            registry_dir.join(file),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<hotnewstuffregistry>\n{stuff}</hotnewstuffregistry>\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    /// A registry entry spelled with a `..` step gets no record site: the scan
+    /// refuses the spelling before it trusts the path's parent, though the
+    /// folded path is one component.
+    #[test]
+    fn an_install_spelled_with_a_parent_step_gets_no_record_site() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let folded = data.join("wallpapers/F");
+        let climbing = data.join("wallpapers/../wallpapers/F");
+        write_registry_entries(&data, "wallpaper.knsregistry", &[&climbing]);
+        let install_dirs =
+            utils::InstallDirs::user(ComponentType::Wallpaper, std::slice::from_ref(&data));
+        assert!(
+            install_dirs.holds(&folded),
+            "the folded path is no component"
+        );
+
+        let registered = registered_in(
+            &[data.join("knewstuff3/wallpaper.knsregistry")],
+            std::slice::from_ref(&data),
+            utils::InstallDirs::user,
+        );
+
+        assert_eq!(
+            registered.paths,
+            Vec::<PathBuf>::new(),
+            "a parent-step spelling got a record site"
+        );
         assert_eq!(registered.unread, Vec::<UnreadRegistry>::new());
     }
 
@@ -1822,7 +3381,12 @@ mod tests {
     const SUDO_CHILD: &str = "PLASMOID_UPDATER_SUDO_TEST_CHILD";
     const SUDO_ROOT: &str = "PLASMOID_UPDATER_SUDO_TEST_ROOT";
 
-    const SYSTEM_REGISTRY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+    /// The system registry the sudo test writes: a foreign entry and one whose
+    /// first line names another install and whose second names the one this
+    /// run updates.
+    fn system_registry(root: &Path) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE khotnewstuff3>
 <hotnewstuffregistry>
   <stuff category="112">
@@ -1835,10 +3399,14 @@ mod tests {
     <name>Fake</name>
     <version>1.0</version>
     <installedfile>/usr/share/color-schemes/Fake.colors</installedfile>
+    <installedfile>{own}</installedfile>
     <id>42</id>
   </stuff>
 </hotnewstuffregistry>
-"#;
+"#,
+            own = root.join("color-schemes/Fake.colors").display(),
+        )
+    }
 
     fn system_scheme_update(root: &Path) -> AvailableUpdate {
         AvailableUpdate {
@@ -1868,7 +3436,8 @@ mod tests {
             let registry = root.join("knewstuff3/colorschemes.knsregistry");
             let done = root.join("child-done");
 
-            update_registry_file(&registry, &system_scheme_update(&root), true).unwrap();
+            let none = utils::InstallDirs::default();
+            update_registry_file(&registry, &system_scheme_update(&root), true, &none).unwrap();
 
             let log = fs::read_to_string(root.join("sudo.log")).unwrap();
             let lines: Vec<&str> = log.lines().collect();
@@ -1886,31 +3455,32 @@ mod tests {
                 "{log}"
             );
             let written = fs::read_to_string(&registry).unwrap();
-            assert!(written.contains("<version>2.0</version>"), "{written}");
+            assert_eq!(written.matches("<stuff ").count(), 3, "{written}");
             assert!(
                 written.contains("<name>Foreign</name>"),
                 "a foreign entry was lost: {written}"
             );
-            // The registry's only `Fake` entry records another install
-            // (`/usr/share/...`) under the same directory name: a system write
-            // never picks an entry by name, so that entry keeps its version and
-            // this install's entry is appended.
+            // The `Fake` entry names another install (`/usr/share/...`) first
+            // and this install second: a system write never rewrites it, drops
+            // only this install's line, and appends this install's own entry.
             let other_install = written
                 .split("<stuff")
                 .find(|entry| entry.contains("/usr/share/color-schemes/Fake.colors"))
                 .unwrap_or_else(|| panic!("the other install's entry was lost: {written}"));
             assert!(
                 other_install.contains("<version>1.0</version>"),
-                "a system write rewrote an entry that only shares the directory name: {written}"
+                "a system write rewrote an entry naming another install first: {written}"
             );
-            let own_path = format!(
-                "<installedfile>{}",
-                root.join("color-schemes/Fake.colors").display()
-            );
+            let own_component = root.join("color-schemes/Fake.colors").display().to_string();
             assert!(
-                written.contains(&own_path),
-                "this install's entry was not appended: {written}"
+                !other_install.contains(&own_component),
+                "the other install's entry kept this install's line: {written}"
             );
+            let own = written
+                .split("<stuff")
+                .find(|entry| entry.contains(&format!("<installedfile>{own_component}")))
+                .unwrap_or_else(|| panic!("this install's entry was not appended: {written}"));
+            assert!(own.contains("<version>2.0</version>"), "{written}");
             assert_eq!(
                 fs::metadata(&registry).unwrap().mode() & 0o777,
                 0o640,
@@ -1925,7 +3495,7 @@ mod tests {
         let registry_dir = root.join("knewstuff3");
         fs::create_dir_all(&registry_dir).unwrap();
         let registry = registry_dir.join("colorschemes.knsregistry");
-        fs::write(&registry, SYSTEM_REGISTRY).unwrap();
+        fs::write(&registry, system_registry(&root)).unwrap();
         fs::set_permissions(&registry, fs::Permissions::from_mode(0o640)).unwrap();
 
         let fake_bin = root.join("bin");
@@ -2030,7 +3600,7 @@ mod tests {
         fs::create_dir_all(&registry_dir).unwrap();
         fs::write(
             registry_dir.join("colorschemes.knsregistry"),
-            SYSTEM_REGISTRY,
+            system_registry(&root),
         )
         .unwrap();
 

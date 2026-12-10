@@ -1,30 +1,35 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fmt;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+/// Returns the absolute directory one XDG `*_HOME` setting names, or `None`
+/// when it names none: the specification's empty value means the default, and
+/// a relative path is invalid and ignored.
+fn xdg_home(variable: &str) -> Option<PathBuf> {
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
 /// Returns the user's data directory, respecting XDG_DATA_HOME.
 pub(crate) fn data_home() -> PathBuf {
-    std::env::var("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| user_home().join(".local/share"))
+    xdg_home("XDG_DATA_HOME").unwrap_or_else(|| user_home().join(".local/share"))
 }
 
 /// Returns the user's cache directory, respecting XDG_CACHE_HOME.
 pub(crate) fn cache_home() -> PathBuf {
-    std::env::var("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| user_home().join(".cache"))
+    xdg_home("XDG_CACHE_HOME").unwrap_or_else(|| user_home().join(".cache"))
 }
 
 /// Returns the user's configuration directory, respecting XDG_CONFIG_HOME.
 pub(crate) fn config_home() -> PathBuf {
-    std::env::var("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| user_home().join(".config"))
+    xdg_home("XDG_CONFIG_HOME").unwrap_or_else(|| user_home().join(".config"))
 }
 
 /// Returns the directories a user-local component may live in.
@@ -48,10 +53,10 @@ static SYSTEM_DATA_DIRS: OnceLock<SystemDataDirs> = OnceLock::new();
 /// respecting XDG_DATA_DIRS.
 ///
 /// The XDG base directory spec's default applies when the variable is unset or
-/// empty. Only directories the user cannot write are kept: `XDG_DATA_DIRS` is
-/// the user's own environment, and a per-user tree on it (a package manager's
-/// export directory) holds registry files anything running as the user can
-/// rewrite.
+/// empty, and a relative directory in it is invalid and dropped. Only
+/// directories the user cannot write are kept: `XDG_DATA_DIRS` is the user's
+/// own environment, and a per-user tree on it (a package manager's export
+/// directory) holds registry files anything running as the user can rewrite.
 ///
 /// A user run (`system == false`) gets an empty list without reading the
 /// environment or the filesystem: user components never come from these
@@ -77,22 +82,29 @@ pub(crate) fn system_data_candidates(system: bool) -> &'static [PathBuf] {
 
 fn system_dirs() -> &'static SystemDataDirs {
     SYSTEM_DATA_DIRS.get_or_init(|| {
-        let raw = std::env::var("XDG_DATA_DIRS")
-            .ok()
-            .filter(|dirs| !dirs.is_empty())
-            .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
-        system_dirs_from(&raw, system_path_trust)
+        system_dirs_from(
+            std::env::var_os("XDG_DATA_DIRS").as_deref(),
+            system_path_trust,
+        )
     })
 }
 
 /// Splits an XDG_DATA_DIRS value into its directories and keeps apart the
-/// ones that may hold system data; a refused directory is left out of those,
-/// with a warning.
-fn system_dirs_from(raw: &str, trust: fn(&Path) -> Trust) -> SystemDataDirs {
+/// ones that may hold system data: an unset or empty value takes the
+/// specification's default, a relative directory is invalid and dropped, and
+/// a refused directory is left out of the trusted ones, with a warning. The
+/// value is split as bytes, so a directory name that is not valid Unicode
+/// still reaches the trust check.
+fn system_dirs_from(raw: Option<&OsStr>, trust: fn(&Path) -> Trust) -> SystemDataDirs {
+    let raw = raw
+        .filter(|dirs| !dirs.is_empty())
+        .unwrap_or_else(|| OsStr::new("/usr/local/share:/usr/share"));
     let candidates: Vec<PathBuf> = raw
-        .split(':')
+        .as_bytes()
+        .split(|byte| *byte == b':')
         .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
+        .map(|dir| PathBuf::from(OsStr::from_bytes(dir)))
+        .filter(|dir| dir.is_absolute())
         .collect();
     let trusted = candidates
         .iter()
@@ -313,6 +325,8 @@ pub(crate) fn fallback_home() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::ffi::OsStringExt as _;
+
     use super::*;
     use crate::testutil::logs::captured_logs_while;
 
@@ -346,6 +360,207 @@ mod tests {
         } else {
             assert!(ch.starts_with(user_home()));
         }
+    }
+
+    /// Runs `test` in a fresh test process with `env` set and `HOME` under a
+    /// fresh tempdir, so a test reads the environment without changing
+    /// another test's: setting variables in this process needs `unsafe`.
+    fn child_with_env(test: &str, env: &[(&str, &str)]) {
+        let env: Vec<(&str, &OsStr)> = env
+            .iter()
+            .map(|(name, value)| (*name, OsStr::new(value)))
+            .collect();
+        child_with_os_env(test, &env);
+    }
+
+    /// [`child_with_env`] for a value that is not valid Unicode.
+    fn child_with_os_env(test: &str, env: &[(&str, &OsStr)]) {
+        let dir = tempfile::tempdir().unwrap();
+        let done = dir.path().join("done");
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env_remove("SUDO_USER")
+            .env_remove("SUDO_USER_HOME")
+            .env("HOME", dir.path())
+            .env("PU_TEST_XDG_CHILD", "1")
+            .env("PU_TEST_XDG_DONE", &done);
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success() && done.exists(),
+            "child run of {test} failed ({}; body completed: {})\n--- stdout\n{}\n--- stderr\n{}",
+            output.status,
+            done.exists(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    /// The home directory the child test process runs with.
+    fn child_home() -> PathBuf {
+        PathBuf::from(std::env::var_os("HOME").unwrap())
+    }
+
+    /// Marks the child test process's body complete.
+    fn child_done() {
+        std::fs::write(std::env::var_os("PU_TEST_XDG_DONE").unwrap(), b"ok").unwrap();
+    }
+
+    /// An empty XDG_DATA_HOME is the specification's empty value: the default
+    /// under the home directory applies.
+    #[test]
+    fn an_empty_data_home_takes_the_default_under_home() {
+        if std::env::var_os("PU_TEST_XDG_CHILD").is_some() {
+            assert_eq!(data_home(), child_home().join(".local/share"));
+            child_done();
+            return;
+        }
+        child_with_env(
+            "paths::tests::an_empty_data_home_takes_the_default_under_home",
+            &[("XDG_DATA_HOME", "")],
+        );
+    }
+
+    /// A relative XDG_DATA_HOME is invalid and ignored: the default under the
+    /// home directory applies.
+    #[test]
+    fn a_relative_data_home_is_invalid_and_takes_the_default_under_home() {
+        if std::env::var_os("PU_TEST_XDG_CHILD").is_some() {
+            assert_eq!(data_home(), child_home().join(".local/share"));
+            child_done();
+            return;
+        }
+        child_with_env(
+            "paths::tests::a_relative_data_home_is_invalid_and_takes_the_default_under_home",
+            &[("XDG_DATA_HOME", "relative/data")],
+        );
+    }
+
+    /// An empty XDG_CONFIG_HOME is the specification's empty value: the
+    /// default under the home directory applies.
+    #[test]
+    fn an_empty_config_home_takes_the_default_under_home() {
+        if std::env::var_os("PU_TEST_XDG_CHILD").is_some() {
+            assert_eq!(config_home(), child_home().join(".config"));
+            child_done();
+            return;
+        }
+        child_with_env(
+            "paths::tests::an_empty_config_home_takes_the_default_under_home",
+            &[("XDG_CONFIG_HOME", "")],
+        );
+    }
+
+    /// A relative XDG_CONFIG_HOME is invalid and ignored: the default under
+    /// the home directory applies.
+    #[test]
+    fn a_relative_config_home_is_invalid_and_takes_the_default_under_home() {
+        if std::env::var_os("PU_TEST_XDG_CHILD").is_some() {
+            assert_eq!(config_home(), child_home().join(".config"));
+            child_done();
+            return;
+        }
+        child_with_env(
+            "paths::tests::a_relative_config_home_is_invalid_and_takes_the_default_under_home",
+            &[("XDG_CONFIG_HOME", "relative/config")],
+        );
+    }
+
+    /// An empty XDG_CACHE_HOME is the specification's empty value: the default
+    /// under the home directory applies.
+    #[test]
+    fn an_empty_cache_home_takes_the_default_under_home() {
+        if std::env::var_os("PU_TEST_XDG_CHILD").is_some() {
+            assert_eq!(cache_home(), child_home().join(".cache"));
+            child_done();
+            return;
+        }
+        child_with_env(
+            "paths::tests::an_empty_cache_home_takes_the_default_under_home",
+            &[("XDG_CACHE_HOME", "")],
+        );
+    }
+
+    /// A relative XDG_CACHE_HOME is invalid and ignored: the default under the
+    /// home directory applies.
+    #[test]
+    fn a_relative_cache_home_is_invalid_and_takes_the_default_under_home() {
+        if std::env::var_os("PU_TEST_XDG_CHILD").is_some() {
+            assert_eq!(cache_home(), child_home().join(".cache"));
+            child_done();
+            return;
+        }
+        child_with_env(
+            "paths::tests::a_relative_cache_home_is_invalid_and_takes_the_default_under_home",
+            &[("XDG_CACHE_HOME", "relative/cache")],
+        );
+    }
+
+    /// An empty XDG_DATA_DIRS is the specification's empty value: the default
+    /// pair of system data directories applies.
+    #[test]
+    fn an_empty_data_dirs_takes_the_spec_default() {
+        if std::env::var_os("PU_TEST_XDG_CHILD").is_some() {
+            assert_eq!(
+                system_data_candidates(true),
+                [
+                    PathBuf::from("/usr/local/share"),
+                    PathBuf::from("/usr/share")
+                ]
+                .as_slice()
+            );
+            child_done();
+            return;
+        }
+        child_with_env(
+            "paths::tests::an_empty_data_dirs_takes_the_spec_default",
+            &[("XDG_DATA_DIRS", "")],
+        );
+    }
+
+    /// A relative directory in XDG_DATA_DIRS is invalid and dropped, while the
+    /// absolute ones around it stay.
+    #[test]
+    fn a_relative_data_dirs_entry_is_dropped() {
+        if std::env::var_os("PU_TEST_XDG_CHILD").is_some() {
+            assert_eq!(
+                system_data_candidates(true),
+                [PathBuf::from("/usr/share")].as_slice()
+            );
+            child_done();
+            return;
+        }
+        child_with_env(
+            "paths::tests::a_relative_data_dirs_entry_is_dropped",
+            &[("XDG_DATA_DIRS", "/usr/share:relative/share")],
+        );
+    }
+
+    /// A non-Unicode XDG_DATA_DIRS is split as bytes: its absolute entries
+    /// survive instead of the string read failing and the default pair
+    /// applying.
+    #[test]
+    fn a_non_unicode_data_dirs_keeps_its_directories() {
+        if std::env::var_os("PU_TEST_XDG_CHILD").is_some() {
+            assert_eq!(
+                system_data_candidates(true),
+                [
+                    PathBuf::from("/usr/share"),
+                    PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/x\xff".to_vec()))
+                ]
+                .as_slice()
+            );
+            child_done();
+            return;
+        }
+        let value = std::ffi::OsString::from_vec(b"/usr/share:/tmp/x\xff".to_vec());
+        child_with_os_env(
+            "paths::tests::a_non_unicode_data_dirs_keeps_its_directories",
+            &[("XDG_DATA_DIRS", value.as_os_str())],
+        );
     }
 
     #[test]
@@ -619,7 +834,11 @@ mod tests {
         }
 
         let roots = system_dirs_from(
-            &format!("{}:{}", user_owned.display(), root_owned.display()),
+            Some(OsStr::new(&format!(
+                "{}:{}",
+                user_owned.display(),
+                root_owned.display()
+            ))),
             system_path_trust,
         )
         .trusted;

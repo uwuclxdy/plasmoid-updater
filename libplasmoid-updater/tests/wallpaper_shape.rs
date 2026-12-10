@@ -4,7 +4,11 @@
 //! test runs in its own sandboxed child process (see `common`).
 
 #![cfg(target_os = "linux")]
-#![expect(clippy::unwrap_used, reason = "test helpers outside #[test] fns")]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helpers outside #[test] fns"
+)]
 
 mod common;
 
@@ -125,20 +129,25 @@ fn assert_capture_holds_no_metadata_patch_warning() {
 
 // --- the fake store ---
 
-/// A store answering the wallpaper's per-id lookup with an entry whose one
-/// link serves `body` as `file`, with its MD5, and an empty catalog page
-/// otherwise.
+/// A store answering the wallpaper's per-id lookup with an entry at
+/// [`NEW_VERSION`] whose one link serves `body` as `file`, with its MD5, and an
+/// empty catalog page otherwise.
 fn start_store(file: &'static str, body: Vec<u8>) -> String {
+    start_store_at(NEW_VERSION, file, body)
+}
+
+/// [`start_store`] with the entry at `version`.
+fn start_store_at(version: &'static str, file: &'static str, body: Vec<u8>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let host = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let entry = format!(
         "<?xml version=\"1.0\"?>\n<ocs><meta><status>ok</status><statuscode>100</statuscode>\
          <message></message><totalitems>1</totalitems><itemsperpage>100</itemsperpage></meta>\
          <data><content details=\"full\"><id>{WALLPAPER_ID}</id><name>{WALLPAPER_NAME}</name>\
-         <version>{NEW_VERSION}</version><typeid>{WALLPAPER_CATEGORY}</typeid>\
+         <version>{version}</version><typeid>{WALLPAPER_CATEGORY}</typeid>\
          <changed>2026-10-01T00:00:00+00:00</changed>\
          <downloadlink1>{host}/dl/{file}</downloadlink1>\
-         <download_version1>{NEW_VERSION}</download_version1>\
+         <download_version1>{version}</download_version1>\
          <downloadmd5sum1>{md5:x}</downloadmd5sum1></content></data></ocs>",
         md5 = md5::compute(&body),
     );
@@ -349,6 +358,13 @@ fn record_beside(component: &Path) -> PathBuf {
     component.with_file_name(name)
 }
 
+/// The hidden sibling the installer builds a component's new tree in (`suffix`
+/// `plasmoid-updater-new`) or moves the old one aside to (`plasmoid-updater-old`).
+fn install_sibling(component: &Path, suffix: &str) -> PathBuf {
+    let name = component.file_name().unwrap().to_string_lossy();
+    component.with_file_name(format!(".{name}.{suffix}"))
+}
+
 /// The wallpaper path the child's sandbox holds, as discovery spells it.
 fn child_wallpaper(name: &str) -> PathBuf {
     PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap())
@@ -356,18 +372,33 @@ fn child_wallpaper(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// The child's run for a wallpaper at `name` that updates: the check offers
+/// The path under the child's home directory, as discovery spells it.
+fn child_in_home(relative: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap()).join(relative)
+}
+
+/// The path under the child's config directory, as discovery spells it.
+fn child_in_config(relative: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap()).join(relative)
+}
+
+/// The path under the child's data directory, as discovery spells it.
+fn child_in_data(relative: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap()).join(relative)
+}
+
+/// The child's run for the wallpaper at `path` that updates: the check offers
 /// it, the update lands it verified at the scanned path, and a second check
 /// offers nothing while discovery still lists it at the new version. `also`
 /// runs on the child's own legs before it marks the body complete, so its
 /// failure names a body that did not finish.
-fn updates_in_place_checking(child: common::Child, name: &str, also: impl FnOnce()) {
+fn updates_at_checking(child: common::Child, path: &Path, also: impl FnOnce()) {
     let config = config(&child.store_url);
     let found = check(&config, &()).unwrap();
     assert_eq!(found.available_updates.len(), 1, "{found:?}");
     let scanned = &found.available_updates[0].installed;
     assert_eq!(scanned.component_type, ComponentType::Wallpaper);
-    assert_eq!(scanned.path, child_wallpaper(name), "{found:?}");
+    assert_eq!(scanned.path.as_path(), path, "{found:?}");
 
     let result = update(&config, &Quiet).unwrap();
     assert!(result.failed.is_empty(), "the update failed: {result:?}");
@@ -388,6 +419,11 @@ fn updates_in_place_checking(child: common::Child, name: &str, also: impl FnOnce
     assert_eq!(installed[0].version, NEW_VERSION, "{installed:?}");
     also();
     child.done();
+}
+
+/// The child's run for a wallpaper at `name` that updates in place.
+fn updates_in_place_checking(child: common::Child, name: &str, also: impl FnOnce()) {
+    updates_at_checking(child, &child_wallpaper(name), also);
 }
 
 /// The child's run for a wallpaper at `name` that updates in place.
@@ -467,19 +503,36 @@ fn under_strace(
     path: &Path,
     inject: &str,
 ) -> Option<std::process::Output> {
+    let inject = format!("inject=renameat2:{inject}:when=1");
+    under_strace_injecting(sandbox, test, store_url, &[path], &[inject.as_str()])
+}
+
+/// `test`'s child, run under `strace` with `injects` applied to the `rename`
+/// and `renameat2` calls naming one of `paths`, or `None` on a host without
+/// `strace`.
+fn under_strace_injecting(
+    sandbox: &Sandbox,
+    test: &str,
+    store_url: &str,
+    paths: &[&Path],
+    injects: &[&str],
+) -> Option<std::process::Output> {
     if Command::new("strace").arg("-V").output().is_err() {
         eprintln!("skipped: no strace on this host to inject the fault with");
         return None;
     }
     let inner = sandbox.child_command(test, store_url);
     let mut command = sandbox.command("strace");
-    command
-        .args(["-f", "-o", "/dev/null", "-P"])
-        .arg(path)
-        .args(["-e", "trace=renameat2", "-e"])
-        .arg(format!("inject=renameat2:{inject}:when=1"))
-        .arg(inner.get_program())
-        .args(inner.get_args());
+    command.args(["-f", "-o", "/dev/null"]);
+    for path in paths {
+        command.arg("-P").arg(path);
+    }
+    command.args(["-e", "trace=rename,renameat2"]);
+    for inject in injects {
+        command.args(["-e", inject]);
+    }
+    command.arg(inner.get_program());
+    command.args(inner.get_args());
     for (key, value) in inner.get_envs() {
         if let Some(value) = value {
             command.env(key, value);
@@ -1654,4 +1707,889 @@ fn a_single_file_wallpaper_served_a_package_becomes_a_directory_at_its_path() {
         !record_beside(&file).exists(),
         "an install record stayed behind"
     );
+}
+
+// --- a wallpaper nested into its own metadata.json ---
+
+/// The entries of a desktop-only package directory: one image and its
+/// `metadata.desktop`.
+const DESKTOP_PACKAGE: [&str; 4] = [
+    "contents/",
+    "contents/images/",
+    "contents/images/1920x1080.png",
+    "metadata.desktop",
+];
+
+/// A desktop-only package at `dir`: `metadata.desktop` and one image.
+fn desktop_package(dir: &Path) {
+    std::fs::create_dir_all(dir.join("contents/images")).unwrap();
+    std::fs::write(dir.join("metadata.desktop"), DESKTOP).unwrap();
+    std::fs::write(dir.join("contents/images/1920x1080.png"), OLD_IMAGE).unwrap();
+}
+
+/// A desktop-only package whose `metadata.json` is a directory holding a copy
+/// of the package, itself nested the same way, four copies deep: the shape an
+/// earlier release left on a live desktop.
+fn install_nested_package(sandbox: &Sandbox) -> PathBuf {
+    let dir = wallpaper_dir(sandbox);
+    let mut level = dir.clone();
+    for _ in 0..5 {
+        desktop_package(&level);
+        level = level.join("metadata.json");
+    }
+    dir
+}
+
+/// The live registry spelling of a nested wallpaper: `<dir>/metadata.json`
+/// five levels deep.
+fn nested_spelling(dir: &Path) -> String {
+    format!("{}{}", dir.display(), "/metadata.json".repeat(5))
+}
+
+/// The desktop-only package archive the store serves at `version`.
+fn desktop_archive(version: &str) -> Vec<u8> {
+    let desktop = format!(
+        "[Desktop Entry]\nName={WALLPAPER_NAME}\nX-KDE-PluginInfo-Name={WALLPAPER_DIR}\nX-KDE-PluginInfo-Version={version}\n"
+    );
+    let image = format!("new-image-{version}");
+    tar_gz(&[
+        ("FakeForest/metadata.desktop", desktop.as_bytes()),
+        ("FakeForest/contents/images/1920x1080.png", image.as_bytes()),
+    ])
+}
+
+/// The `metadata.json` package archive the store serves at `version`.
+fn json_archive(version: &str) -> Vec<u8> {
+    let metadata = format!(
+        r#"{{"KPlugin":{{"Id":"{WALLPAPER_DIR}","Name":"{WALLPAPER_NAME}","Version":"{version}"}}}}"#
+    );
+    let image = format!("new-image-{version}");
+    tar_gz(&[
+        ("FakeForest/metadata.json", metadata.as_bytes()),
+        ("FakeForest/contents/images/1920x1080.png", image.as_bytes()),
+    ])
+}
+
+/// Writes the wallpaper registry holding one entry at `OLD_VERSION` per
+/// `(id, name, installedfiles)`, each `installedfile` on its own line.
+fn register_entries(sandbox: &Sandbox, entries: &[(u64, &str, Vec<String>)]) {
+    let stuff: String = entries
+        .iter()
+        .map(|(id, name, files)| {
+            let lines: String = files
+                .iter()
+                .map(|file| format!("    <installedfile>{file}</installedfile>\n"))
+                .collect();
+            format!(
+                "  <stuff category=\"{WALLPAPER_CATEGORY}\">\n    <name>{name}</name>\n    <providerid>api.kde-look.org</providerid>\n    <version>{OLD_VERSION}</version>\n{lines}    <id>{id}</id>\n    <status>installed</status>\n  </stuff>\n"
+            )
+        })
+        .collect();
+    let registry = sandbox.data_home().join("knewstuff3/wallpaper.knsregistry");
+    std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
+    std::fs::write(
+        registry,
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE khotnewstuff3>\n<hotnewstuffregistry>\n{stuff}</hotnewstuffregistry>\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// One registry entry as the assertions compare it: its id, its version and
+/// its `installedfile` lines, in order.
+#[derive(Debug, PartialEq, Eq)]
+struct Entry {
+    id: String,
+    version: String,
+    files: Vec<String>,
+}
+
+/// Every `<stuff>` entry of the wallpaper registry, in order.
+fn registry_entries(sandbox: &Sandbox) -> Vec<Entry> {
+    registry(sandbox)
+        .split("<stuff ")
+        .skip(1)
+        .map(|rest| {
+            let block = rest.split("</stuff>").next().unwrap();
+            Entry {
+                id: elements(block, "id").concat(),
+                version: elements(block, "version").concat(),
+                files: elements(block, "installedfile"),
+            }
+        })
+        .collect()
+}
+
+/// The one entry the updater leaves for the wallpaper at `path`: its store
+/// id, `version`, and one `installedfile` in the spelling the writer gives a
+/// directory.
+fn repaired_entry(path: &Path, version: &str) -> Entry {
+    Entry {
+        id: WALLPAPER_ID.to_string(),
+        version: version.to_string(),
+        files: vec![format!("{}/metadata.json", path.display())],
+    }
+}
+
+/// The package directory after a repair from [`desktop_archive`] at
+/// `version`: the package alone, holding the served image.
+fn assert_repaired_package(dir: &Path, version: &str) {
+    assert_eq!(entries(dir), DESKTOP_PACKAGE, "the repaired directory");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("contents/images/1920x1080.png")).unwrap(),
+        format!("new-image-{version}"),
+        "the image is not the download"
+    );
+}
+
+/// The one backup of the wallpaper directory holds `before` byte for byte,
+/// every nested level included.
+fn assert_backup_holds(sandbox: &Sandbox, before: &BTreeMap<String, Vec<u8>>) {
+    let backups = backups_named(sandbox, WALLPAPER_DIR);
+    assert_eq!(backups.len(), 1, "not one backup: {backups:?}");
+    assert_eq!(
+        entries(&backups[0]),
+        entries_of(before),
+        "the backup's tree"
+    );
+    assert_eq!(&snapshot(&backups[0]), before, "the backup's bytes");
+}
+
+/// The child's run for one update that lands one component, whichever
+/// version the store offers.
+fn updates_once(child: common::Child) {
+    let result = update(&config(&child.store_url), &Quiet).unwrap();
+    assert!(result.failed.is_empty(), "the update failed: {result:?}");
+    assert_eq!(result.succeeded.len(), 1, "{result:?}");
+    assert_eq!(
+        result.succeeded[0].path,
+        child_wallpaper(WALLPAPER_DIR),
+        "{result:?}"
+    );
+    child.done();
+}
+
+/// The child's run for the update of the one listed wallpaper while another
+/// install's registry entry names it too: it lands the package at
+/// `WALLPAPER_DIR`, and both installs stay listed at their own versions.
+fn updates_the_listed_entry_only(child: common::Child) {
+    let config = config(&child.store_url);
+    let found = check(&config, &()).unwrap();
+    assert_eq!(found.available_updates.len(), 1, "{found:?}");
+    let scanned = &found.available_updates[0].installed;
+    assert_eq!(scanned.path, child_wallpaper(WALLPAPER_DIR), "{found:?}");
+
+    let result = update(&config, &Quiet).unwrap();
+    assert!(result.failed.is_empty(), "the update failed: {result:?}");
+    assert_eq!(result.succeeded.len(), 1, "{result:?}");
+    assert_eq!(result.succeeded[0].path, scanned.path, "{result:?}");
+
+    let installed = get_installed(&config).unwrap();
+    let fake = installed
+        .iter()
+        .find(|component| component.directory_name == WALLPAPER_DIR)
+        .expect("the updated wallpaper is no longer listed");
+    assert_eq!(fake.version, result.succeeded[0].version, "{installed:?}");
+    let other = installed
+        .iter()
+        .find(|component| component.directory_name == "Other")
+        .expect("the other install is no longer listed");
+    assert_eq!(other.version, OLD_VERSION, "{installed:?}");
+
+    let again = check(&config, &()).unwrap();
+    assert!(again.available_updates.is_empty(), "{again:?}");
+    child.done();
+}
+
+/// The child's run for a registry entry naming a run root: the entry is no
+/// component, so nothing is offered, updated or listed.
+fn nothing_updates(child: common::Child) {
+    let config = config(&child.store_url);
+    let found = check(&config, &()).unwrap();
+    assert!(found.available_updates.is_empty(), "{found:?}");
+    let result = update(&config, &Quiet).unwrap();
+    assert!(
+        result.succeeded.is_empty() && result.failed.is_empty(),
+        "{result:?}"
+    );
+    assert!(get_installed(&config).unwrap().is_empty());
+    child.done();
+}
+
+/// How the skip line of an entry naming a folder that holds components ends.
+const TOP_LEVEL: &str = "names a top-level folder, not one component";
+/// How the skip line of an entry outside the user data directories ends.
+const OUTSIDE: &str = "is outside the user data directories";
+
+/// The child's run for a registry entry whose path is no component: no update
+/// is offered or applied, nothing is listed as a component, and the skip names
+/// `path` with the line ending in `why`.
+fn skipped(child: common::Child, path: &Path, why: &str) {
+    start_capture();
+    let config = config(&child.store_url);
+    let found = check(&config, &()).unwrap();
+    assert!(found.available_updates.is_empty(), "{found:?}");
+    let result = update(&config, &Quiet).unwrap();
+    assert!(
+        result.succeeded.is_empty() && result.failed.is_empty(),
+        "{result:?}"
+    );
+    assert!(get_installed(&config).unwrap().is_empty());
+    #[expect(
+        clippy::unnecessary_debug_formatting,
+        reason = "the line quotes the path as the registry warning logs it"
+    )]
+    let line = format!("registry: ignoring Wallpaper entry {WALLPAPER_NAME:?}: {path:?} {why}");
+    let lines = LINES.lock().unwrap().clone();
+    assert!(lines.iter().any(|logged| logged == &line), "{lines:#?}");
+    child.done();
+}
+
+/// The live shape: the nested tree with one `installedfile` naming
+/// `<dir>/metadata.json` five levels deep. One update installs the package at
+/// `<dir>` alone, verified, leaves one entry with one line, and the backup it
+/// took holds the nested tree as it was.
+#[test]
+fn a_wallpaper_nested_into_its_metadata_json_is_repaired_to_the_package_alone() {
+    if let Some(child) = common::child() {
+        updates_in_place(child, WALLPAPER_DIR);
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let dir = install_nested_package(&sandbox);
+    register(&sandbox, &nested_spelling(&dir));
+    let before = snapshot(&dir);
+    sandbox.run_child(
+        "a_wallpaper_nested_into_its_metadata_json_is_repaired_to_the_package_alone",
+        &start_store("forest.tar.gz", desktop_archive(NEW_VERSION)),
+    );
+    assert_repaired_package(&dir, NEW_VERSION);
+    assert_eq!(
+        registry_entries(&sandbox),
+        [repaired_entry(&dir, NEW_VERSION)],
+        "the registry: {}",
+        registry(&sandbox)
+    );
+    assert_backup_holds(&sandbox, &before);
+    assert!(
+        !record_beside(&dir).exists(),
+        "an install record stayed behind"
+    );
+}
+
+/// The nested tree whose one entry lists `<dir>/metadata.json` five times:
+/// one update repairs the tree and leaves the entry one line.
+#[test]
+fn a_nested_wallpaper_whose_entry_repeats_its_installedfile_keeps_one_line() {
+    if let Some(child) = common::child() {
+        updates_in_place(child, WALLPAPER_DIR);
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let dir = install_nested_package(&sandbox);
+    register_entries(
+        &sandbox,
+        &[(
+            WALLPAPER_ID,
+            WALLPAPER_NAME,
+            vec![format!("{}/metadata.json", dir.display()); 5],
+        )],
+    );
+    let before = snapshot(&dir);
+    sandbox.run_child(
+        "a_nested_wallpaper_whose_entry_repeats_its_installedfile_keeps_one_line",
+        &start_store("forest.tar.gz", desktop_archive(NEW_VERSION)),
+    );
+    assert_repaired_package(&dir, NEW_VERSION);
+    assert_eq!(
+        registry_entries(&sandbox),
+        [repaired_entry(&dir, NEW_VERSION)],
+        "the registry: {}",
+        registry(&sandbox)
+    );
+    assert_backup_holds(&sandbox, &before);
+}
+
+/// The repair's swap cannot undo itself: the exchange is refused, the swap's
+/// second rename fails, and the put-back of the tree it moved aside fails too
+/// (`EINVAL` and `EIO` injected on those calls), so the nested tree comes back
+/// from the backup the repair took, byte for byte, and the registry is left as
+/// it was.
+#[test]
+fn a_failed_repair_restores_the_nested_tree_from_its_backup() {
+    const TEST: &str = "a_failed_repair_restores_the_nested_tree_from_its_backup";
+    if let Some(child) = common::child() {
+        let dir = child_wallpaper(WALLPAPER_DIR);
+        fails_with(
+            child,
+            FailureKind::Install,
+            &format!("{}: Input/output error (os error 5)", dir.display()),
+        );
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let dir = install_nested_package(&sandbox);
+    register(&sandbox, &nested_spelling(&dir));
+    let registered = registry(&sandbox);
+    let before = snapshot(&dir);
+    let store = start_store("forest.tar.gz", desktop_archive(NEW_VERSION));
+    let temp_new = install_sibling(&dir, "plasmoid-updater-new");
+    let temp_old = install_sibling(&dir, "plasmoid-updater-old");
+    let Some(output) = under_strace_injecting(
+        &sandbox,
+        TEST,
+        &store,
+        &[dir.as_path(), temp_new.as_path(), temp_old.as_path()],
+        &[
+            "inject=renameat2:error=EINVAL:when=1",
+            "inject=rename:error=EIO:when=2..3",
+        ],
+    ) else {
+        return;
+    };
+    assert!(
+        output.status.success() && sandbox.child_marker().exists(),
+        "child failed ({})\n--- stderr\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert_eq!(entries(&dir), entries_of(&before), "the restored tree");
+    assert_eq!(snapshot(&dir), before, "the restored bytes");
+    assert_backup_holds(&sandbox, &before);
+    assert_eq!(registry(&sandbox), registered, "the registry changed");
+    assert!(
+        !record_beside(&dir).exists(),
+        "an install record stayed behind"
+    );
+}
+
+/// A wallpaper installed as one file named `metadata.json` straight in the
+/// wallpapers directory is that file: the update replaces the file and leaves
+/// every other wallpaper in place.
+#[test]
+fn a_single_file_wallpaper_named_metadata_json_stays_that_file() {
+    if let Some(child) = common::child() {
+        updates_in_place(child, "metadata.json");
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let file = wallpapers(&sandbox).join("metadata.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, OLD_IMAGE).unwrap();
+    std::fs::write(wallpapers(&sandbox).join("Other.png"), "other-image").unwrap();
+    register(&sandbox, &file.display().to_string());
+    sandbox.run_child(
+        "a_single_file_wallpaper_named_metadata_json_stays_that_file",
+        &start_store("forest.png", PNG_2X1.to_vec()),
+    );
+    assert_eq!(
+        snapshot(&wallpapers(&sandbox)),
+        BTreeMap::from([
+            ("Other.png".to_string(), b"other-image".to_vec()),
+            ("metadata.json".to_string(), PNG_2X1.to_vec()),
+        ]),
+        "the wallpapers directory"
+    );
+    assert_eq!(
+        entries(&wallpapers(&sandbox)),
+        ["Other.png", "metadata.json"],
+        "the wallpapers directory's entries"
+    );
+    assert_eq!(
+        registry_entries(&sandbox),
+        [Entry {
+            id: WALLPAPER_ID.to_string(),
+            version: NEW_VERSION.to_string(),
+            files: vec![file.display().to_string()],
+        }],
+        "the registry: {}",
+        registry(&sandbox)
+    );
+}
+
+/// Two registry entries naming one wallpaper directory are one component:
+/// each of two updates installs it once, and after the first the registry
+/// holds one entry for it with one line, at the installed version.
+#[test]
+fn two_entries_for_one_wallpaper_directory_collapse_into_one() {
+    const TEST: &str = "two_entries_for_one_wallpaper_directory_collapse_into_one";
+    if let Some(child) = common::child() {
+        updates_once(child);
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let dir = install_package(&sandbox);
+    register_entries(
+        &sandbox,
+        &[
+            (
+                WALLPAPER_ID,
+                WALLPAPER_NAME,
+                vec![format!("{}/*", dir.display())],
+            ),
+            (
+                WALLPAPER_ID,
+                WALLPAPER_NAME,
+                vec![format!("{}/metadata.json", dir.display())],
+            ),
+        ],
+    );
+    for version in [NEW_VERSION, "3.0"] {
+        sandbox.run_child(
+            TEST,
+            &start_store_at(version, "forest.tar.gz", json_archive(version)),
+        );
+        assert_eq!(
+            registry_entries(&sandbox),
+            [repaired_entry(&dir, version)],
+            "the registry after the update to {version}: {}",
+            registry(&sandbox)
+        );
+    }
+}
+
+/// The nested tree under a legacy spelling naming its inner `metadata.json`,
+/// beside another entry whose path runs through the wallpaper directory:
+/// each of two updates rewrites the wallpaper's own entry in place and appends
+/// none, and the other entry stays as it was.
+#[test]
+fn a_nested_wallpaper_beside_an_entry_naming_its_directory_appends_no_entry() {
+    const TEST: &str = "a_nested_wallpaper_beside_an_entry_naming_its_directory_appends_no_entry";
+    if let Some(child) = common::child() {
+        updates_once(child);
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let dir = install_nested_package(&sandbox);
+    let gone = format!("{}/gone.png", dir.display());
+    register_entries(
+        &sandbox,
+        &[
+            (
+                WALLPAPER_ID,
+                WALLPAPER_NAME,
+                vec![format!("{}/metadata.json/metadata.json", dir.display())],
+            ),
+            (999_302, "Gone", vec![gone.clone()]),
+        ],
+    );
+    for version in [NEW_VERSION, "3.0"] {
+        sandbox.run_child(
+            TEST,
+            &start_store_at(version, "forest.tar.gz", desktop_archive(version)),
+        );
+        assert_repaired_package(&dir, version);
+        assert_eq!(
+            registry_entries(&sandbox),
+            [
+                repaired_entry(&dir, version),
+                Entry {
+                    id: "999302".to_string(),
+                    version: OLD_VERSION.to_string(),
+                    files: vec![gone.clone()],
+                },
+            ],
+            "the registry after the update to {version}: {}",
+            registry(&sandbox)
+        );
+    }
+}
+
+/// An entry whose first line names another install and whose second line names
+/// this one, beside the entry discovery lists for this install: each of two
+/// updates rewrites the listed entry in place, keeps the other install's line
+/// and leaves that install untouched, so the wallpaper stays listed by `check`
+/// and `list-installed` with its own id and version.
+#[test]
+fn a_wallpaper_beside_an_entry_naming_another_install_stays_listed() {
+    const TEST: &str = "a_wallpaper_beside_an_entry_naming_another_install_stays_listed";
+    if let Some(child) = common::child() {
+        updates_the_listed_entry_only(child);
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let dir = install_package(&sandbox);
+    let other = wallpapers(&sandbox).join("Other");
+    desktop_package(&other);
+    let other_before = snapshot(&other);
+    let other_line = format!("{}/metadata.desktop", other.display());
+    register_entries(
+        &sandbox,
+        &[
+            (
+                999_303,
+                "Other",
+                vec![
+                    other_line.clone(),
+                    format!("{}/metadata.json", dir.display()),
+                ],
+            ),
+            (
+                WALLPAPER_ID,
+                WALLPAPER_NAME,
+                vec![format!("{}/*", dir.display())],
+            ),
+        ],
+    );
+    for version in [NEW_VERSION, "3.0"] {
+        sandbox.run_child(
+            TEST,
+            &start_store_at(version, "forest.tar.gz", json_archive(version)),
+        );
+        assert_eq!(
+            registry_entries(&sandbox),
+            [
+                Entry {
+                    id: "999303".to_string(),
+                    version: OLD_VERSION.to_string(),
+                    files: vec![other_line.clone()],
+                },
+                repaired_entry(&dir, version),
+            ],
+            "the registry after the update to {version}: {}",
+            registry(&sandbox)
+        );
+        assert_eq!(
+            snapshot(&other),
+            other_before,
+            "the other install was replaced: after the update to {version}"
+        );
+    }
+}
+
+// --- a package under the home directory ---
+
+/// A json package at `dir` at 1.0: `metadata.json` and one image.
+fn json_package(dir: &Path) {
+    std::fs::create_dir_all(dir.join("contents/images")).unwrap();
+    std::fs::write(
+        dir.join("metadata.json"),
+        format!(
+            r#"{{"KPlugin":{{"Id":"{WALLPAPER_DIR}","Name":"{WALLPAPER_NAME}","Version":"{OLD_VERSION}"}}}}"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join("contents/images/1920x1080.png"), OLD_IMAGE).unwrap();
+}
+
+/// A package directly in the home directory, its entry naming the package's
+/// `metadata.json`: a wallpaper installs into the data directory's wallpapers
+/// folder, and the home directory is no data directory, so neither the package
+/// nor its `metadata.json` is a direct child of one. The entry is skipped with
+/// the outside-the-user-data-directories line, and the package stays as it
+/// was.
+#[test]
+fn a_package_metadata_under_the_home_directory_is_no_component() {
+    const TEST: &str = "a_package_metadata_under_the_home_directory_is_no_component";
+    if let Some(child) = common::child() {
+        skipped(child, &child_in_home("wallpapers/metadata.json"), OUTSIDE);
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let dir = sandbox.home_dir().join("wallpapers");
+    json_package(&dir);
+    let before = snapshot(&dir);
+    register(&sandbox, &format!("{}/metadata.json", dir.display()));
+    sandbox.run_child(
+        TEST,
+        &start_store("forest.tar.gz", json_archive(NEW_VERSION)),
+    );
+    assert_eq!(snapshot(&dir), before, "the package after the run");
+}
+
+// --- a run root or a type's install directory is never a component ---
+
+/// A registry entry naming `<config>/metadata.json`: the config root is no
+/// data directory, so the file in it is no component and never names the
+/// root either. The entry is skipped with the outside-the-user-data-directories
+/// line, and the root's files stay, that file included.
+#[test]
+fn a_metadata_leaf_in_the_config_root_updates_nothing() {
+    const TEST: &str = "a_metadata_leaf_in_the_config_root_updates_nothing";
+    if let Some(child) = common::child() {
+        skipped(child, &child_in_config("metadata.json"), OUTSIDE);
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let root = sandbox.xdg_config_home();
+    let leaf = root.join("metadata.json");
+    std::fs::write(root.join("keep.rc"), "keep").unwrap();
+    std::fs::write(&leaf, OLD_IMAGE).unwrap();
+    let before = snapshot(&root);
+    register(&sandbox, &leaf.display().to_string());
+    sandbox.run_child(
+        TEST,
+        &start_store("forest.tar.gz", json_archive(NEW_VERSION)),
+    );
+    assert_eq!(snapshot(&root), before, "the config root after the run");
+}
+
+/// The same in the home root, with the data home outside it.
+#[test]
+fn a_metadata_leaf_in_the_home_root_updates_nothing() {
+    const TEST: &str = "a_metadata_leaf_in_the_home_root_updates_nothing";
+    if let Some(child) = common::child() {
+        skipped(child, &child_in_home("metadata.json"), OUTSIDE);
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let root = sandbox.home_dir();
+    let leaf = root.join("metadata.json");
+    std::fs::write(root.join("keep.rc"), "keep").unwrap();
+    std::fs::write(&leaf, OLD_IMAGE).unwrap();
+    let before = snapshot(&root);
+    register(&sandbox, &leaf.display().to_string());
+    sandbox.run_child(
+        TEST,
+        &start_store("forest.tar.gz", json_archive(NEW_VERSION)),
+    );
+    assert_eq!(snapshot(&root), before, "the home root after the run");
+}
+
+/// A registry entry naming the config root itself is no component: nothing is
+/// offered or updated, and the root's files stay.
+#[test]
+fn a_registry_entry_naming_the_config_root_updates_nothing() {
+    const TEST: &str = "a_registry_entry_naming_the_config_root_updates_nothing";
+    if let Some(child) = common::child() {
+        nothing_updates(child);
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let root = sandbox.xdg_config_home();
+    std::fs::write(root.join("keep.rc"), "keep").unwrap();
+    register(&sandbox, &root.display().to_string());
+    sandbox.run_child(
+        TEST,
+        &start_store("forest.tar.gz", json_archive(NEW_VERSION)),
+    );
+    assert_eq!(entries(&root), ["keep.rc"], "the config root after the run");
+}
+
+/// The same for the spelling KNewStuff records a directory with: a root with
+/// a trailing `/*`.
+#[test]
+fn a_registry_entry_naming_the_config_root_with_a_star_updates_nothing() {
+    const TEST: &str = "a_registry_entry_naming_the_config_root_with_a_star_updates_nothing";
+    if let Some(child) = common::child() {
+        nothing_updates(child);
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let root = sandbox.xdg_config_home();
+    std::fs::write(root.join("keep.rc"), "keep").unwrap();
+    register(&sandbox, &format!("{}/*", root.display()));
+    sandbox.run_child(
+        TEST,
+        &start_store("forest.tar.gz", json_archive(NEW_VERSION)),
+    );
+    assert_eq!(entries(&root), ["keep.rc"], "the config root after the run");
+}
+
+/// The wallpapers directory itself holds the type's components: a registry
+/// entry naming it (KNewStuff's `<dir>/*`, its `/*` trimmed) is no component,
+/// so nothing is offered or updated, every wallpaper in it stays, and the skip
+/// names the directory with the top-level-folder line.
+#[test]
+fn a_registry_entry_naming_the_wallpapers_directory_updates_nothing() {
+    const TEST: &str = "a_registry_entry_naming_the_wallpapers_directory_updates_nothing";
+    if let Some(child) = common::child() {
+        skipped(child, &child_in_data("wallpapers"), TOP_LEVEL);
+        return;
+    }
+    let sandbox = Sandbox::new();
+    install_package(&sandbox);
+    std::fs::write(wallpapers(&sandbox).join("keep.png"), OLD_IMAGE).unwrap();
+    register(&sandbox, &format!("{}/*", wallpapers(&sandbox).display()));
+    sandbox.run_child(
+        TEST,
+        &start_store("forest.tar.gz", json_archive(NEW_VERSION)),
+    );
+    assert_eq!(
+        entries(&wallpapers(&sandbox)),
+        [
+            "FakeForest/",
+            "FakeForest/contents/",
+            "FakeForest/contents/images/",
+            "FakeForest/contents/images/1920x1080.png",
+            "FakeForest/contents/screenshot.png",
+            "FakeForest/metadata.json",
+            "keep.png",
+        ],
+        "the wallpapers directory after the run"
+    );
+}
+
+/// Another type's install folder is no wallpaper either: a wallpaper entry
+/// naming the icon themes folder (`<data>/icons/*`) offers and updates
+/// nothing, every icon theme in it stays, and the skip names the folder with
+/// the top-level-folder line.
+#[test]
+fn a_wallpaper_entry_naming_the_icon_themes_folder_updates_nothing() {
+    const TEST: &str = "a_wallpaper_entry_naming_the_icon_themes_folder_updates_nothing";
+    if let Some(child) = common::child() {
+        skipped(child, &child_in_data("icons"), TOP_LEVEL);
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let icons = sandbox.data_home().join("icons");
+    std::fs::create_dir_all(icons.join("Keep")).unwrap();
+    std::fs::write(icons.join("Keep/index.theme"), "[Icon Theme]\n").unwrap();
+    register(&sandbox, &format!("{}/*", icons.display()));
+    sandbox.run_child(
+        TEST,
+        &start_store("forest.tar.gz", json_archive(NEW_VERSION)),
+    );
+    assert_eq!(
+        entries(&icons),
+        ["Keep/", "Keep/index.theme"],
+        "the icon themes folder after the run"
+    );
+}
+
+// --- the entry discovery lists, by its first line that holds a path ---
+
+/// An entry whose first `installedfile` is empty is listed by its first line
+/// that holds a path, as discovery reads it: the update rewrites that entry and
+/// drops a second record of the install, so the component keeps its own name
+/// and store id.
+#[test]
+fn an_entry_whose_first_installedfile_is_empty_is_the_one_rewritten() {
+    const TEST: &str = "an_entry_whose_first_installedfile_is_empty_is_the_one_rewritten";
+    if let Some(child) = common::child() {
+        let config = config(&child.store_url);
+        updates_in_place_checking(child, WALLPAPER_DIR, || {
+            let installed = get_installed(&config).unwrap();
+            assert_eq!(
+                installed
+                    .iter()
+                    .map(|component| component.name.as_str())
+                    .collect::<Vec<_>>(),
+                [WALLPAPER_NAME],
+                "{installed:?}"
+            );
+        });
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let dir = wallpaper_dir(&sandbox);
+    json_package(&dir);
+    let star = format!("{}/*", dir.display());
+    register_entries(
+        &sandbox,
+        &[
+            (
+                WALLPAPER_ID,
+                WALLPAPER_NAME,
+                vec![String::new(), star.clone()],
+            ),
+            (999_302, "Second g-record", vec![star]),
+        ],
+    );
+    sandbox.run_child(
+        TEST,
+        &start_store("forest.tar.gz", json_archive(NEW_VERSION)),
+    );
+    assert_eq!(
+        registry_entries(&sandbox),
+        [Entry {
+            id: WALLPAPER_ID.to_string(),
+            version: NEW_VERSION.to_string(),
+            files: vec![String::new(), format!("{}/metadata.json", dir.display())],
+        }],
+        "the registry: {}",
+        registry(&sandbox)
+    );
+}
+
+// --- a record an earlier release left beside a type folder ---
+
+/// An earlier release read the wallpapers folder itself as a component, and a
+/// run of it killed while swapping that folder left its install record beside
+/// the folder, in the data directory: the next update finds the record and
+/// puts the folder back from its backup, though no entry names the folder as a
+/// component any more.
+#[test]
+fn a_record_an_earlier_release_left_beside_the_wallpapers_folder_is_repaired() {
+    const TEST: &str = "a_record_an_earlier_release_left_beside_the_wallpapers_folder_is_repaired";
+    if let Some(child) = common::child() {
+        nothing_updates(child);
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let folder = wallpapers(&sandbox);
+    install_package(&sandbox);
+    std::fs::write(folder.join("keep.png"), OLD_IMAGE).unwrap();
+    let before = snapshot(&folder);
+    let backup = sandbox
+        .cache_dir()
+        .join("plasmoid-updater/backups/2020-01-01T00-00-00/wallpapers/wallpapers");
+    for (relative, bytes) in &before {
+        let path = backup.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("half.png"), "half").unwrap();
+    let record = record_beside(&folder);
+    let mut line = backup.as_os_str().as_encoded_bytes().to_vec();
+    line.push(b'\n');
+    std::fs::write(&record, line).unwrap();
+    register(&sandbox, &format!("{}/*", folder.display()));
+    sandbox.run_child(
+        TEST,
+        &start_store("forest.tar.gz", json_archive(NEW_VERSION)),
+    );
+    assert_eq!(
+        snapshot(&folder),
+        before,
+        "the wallpapers folder after the run"
+    );
+    assert!(!record.exists(), "the record survived the repair");
+}
+
+/// The same record, with no registry entry naming the folder it sits beside:
+/// only the recover directories' parent site can find it, so a narrowed site
+/// set leaves the half-written folder unrepaired.
+#[test]
+fn a_record_left_beside_the_wallpapers_folder_is_found_without_a_registry_entry() {
+    const TEST: &str =
+        "a_record_left_beside_the_wallpapers_folder_is_found_without_a_registry_entry";
+    if let Some(child) = common::child() {
+        nothing_updates(child);
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let folder = wallpapers(&sandbox);
+    install_package(&sandbox);
+    std::fs::remove_file(sandbox.data_home().join("knewstuff3/wallpaper.knsregistry")).unwrap();
+    std::fs::write(folder.join("keep.png"), OLD_IMAGE).unwrap();
+    let before = snapshot(&folder);
+    let backup = sandbox
+        .cache_dir()
+        .join("plasmoid-updater/backups/2020-01-01T00-00-00/wallpapers/wallpapers");
+    for (relative, bytes) in &before {
+        let path = backup.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("half.png"), "half").unwrap();
+    let record = record_beside(&folder);
+    let mut line = backup.as_os_str().as_encoded_bytes().to_vec();
+    line.push(b'\n');
+    std::fs::write(&record, line).unwrap();
+    sandbox.run_child(
+        TEST,
+        &start_store("forest.tar.gz", json_archive(NEW_VERSION)),
+    );
+    assert_eq!(
+        snapshot(&folder),
+        before,
+        "the wallpapers folder after the run"
+    );
+    assert!(!record.exists(), "the record survived the repair");
 }

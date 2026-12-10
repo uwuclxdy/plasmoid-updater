@@ -106,6 +106,9 @@ pub(super) struct UpdateFields<'a> {
     /// `installedfile` names the install path: true for a user write, false for
     /// a `--system` write, which must never pick an entry by name.
     pub name_fallback: bool,
+    /// Where the component's type sits, which every `installedfile` is
+    /// resolved against.
+    pub install_dirs: &'a utils::InstallDirs,
 }
 
 fn parse_error(detail: impl Into<String>) -> Error {
@@ -356,65 +359,235 @@ fn root_end(xml: &str) -> Result<RootEnd> {
 
 /// Updates an existing entry in the registry XML.
 /// Returns `Some(new_xml)` if entry was found and updated, `None` if not found.
-pub(super) fn update_entry(xml: &str, fields: &UpdateFields) -> Result<Option<String>> {
-    let Some(target) = find_target_index(
-        xml,
-        fields.installed_path,
-        fields.directory_name,
-        fields.name_fallback,
-    )?
-    else {
+pub(super) fn update_entry(xml: &str, fields: &UpdateFields<'_>) -> Result<Option<String>> {
+    let Some(target) = find_target(xml, fields)? else {
         return Ok(None);
     };
 
-    rewrite_with_updates(xml, target, fields)
+    rewrite_with_updates(xml, &target, fields)
 }
 
-/// Locates the `<stuff>` entry an update belongs to, and which of that entry's
-/// `installedfile` elements matched.
+/// What an update writes: the `<stuff>` entry it rewrites when one belongs to
+/// the install, and every other record of that install it drops.
+struct Target {
+    /// The entry's index in document order; `None` when no entry belongs to the
+    /// install and only the lines recording it elsewhere are dropped.
+    entry: Option<usize>,
+    /// The ordinal of the entry's `installedfile` that matched, from one.
+    file: Option<usize>,
+    /// Every other `installedfile`, `(entry, ordinal)`, that names the same
+    /// install: a duplicate line in the entry, or a line of another entry it
+    /// does not open.
+    duplicates: Vec<(usize, usize)>,
+    /// Every other entry whose `installedfile` elements all name the same
+    /// install: a second record of it, dropped whole.
+    duplicate_entries: Vec<usize>,
+}
+
+impl Target {
+    fn drops_entry(&self, entry: usize) -> bool {
+        self.duplicate_entries.contains(&entry)
+    }
+
+    fn drops_file(&self, entry: usize, ordinal: usize) -> bool {
+        self.duplicates.contains(&(entry, ordinal))
+    }
+}
+
+/// Locates the `<stuff>` entry an update belongs to, which of that entry's
+/// `installedfile` elements matched, and the other records of that install.
 ///
-/// An entry whose `installedfile` names the normalized resolved install root,
-/// the spelling the id cache keys an install by, wins, so an entry naming
-/// another root's same-named install never answers. When none does and
-/// `name_fallback` is set (a user write), the one entry of this registry whose
-/// `installedfile` names `directory_name` as a path segment answers instead:
-/// that repairs a record made under a spelling normalization cannot fold, such
-/// as a moved or symlinked data directory. Two such entries are ambiguous, and
+/// An entry belongs to the install only when its first `installedfile` holding
+/// a path (discovery skips an empty one) names it: the normalized resolved
+/// install root, the spelling the id cache keys an install by, with no `..`
+/// step discovery would refuse, so an entry naming another root's same-named
+/// install never answers, and a rewrite never moves a component's record onto
+/// the entry of a component another line names. An entry whose first line
+/// names another install answers no update of this one, whatever a later line
+/// names: the update appends its own record and drops that later line. Of
+/// several entries naming the install, the first does. When none does and
+/// `name_fallback` is set (a user write), the entry of this registry whose
+/// first `installedfile` names `directory_name` as a path segment answers
+/// instead, provided every `installedfile` naming it without a `..` step names
+/// one install, the folder of that name it runs through, and that install is
+/// this one or no component of this run: that repairs records made under
+/// spellings normalization cannot fold, such as a moved or symlinked data
+/// directory. Entries naming two different installs are ambiguous, and
 /// appending a record beats guessing which one is stale. A `--system` write
-/// never falls back. `uninstalledfile` records files a component removed, so it
-/// never names the entry an update belongs to.
-fn find_target_index(
-    xml: &str,
-    installed_path: &Path,
-    directory_name: &str,
-    name_fallback: bool,
-) -> Result<Option<(usize, usize)>> {
-    let wanted = utils::normalize_installed_path(&installed_path.to_string_lossy());
+/// never falls back.
+/// `uninstalledfile` records files a component removed, so it never names the
+/// entry an update belongs to.
+///
+/// Every other `installedfile` resolving to the install root, or naming the
+/// install the fallback matched, records the same install again: the rewrite
+/// drops an entry all of whose lines do, and drops such a line from any other
+/// entry unless it opens that entry. The opening line says whose store id the
+/// entry holds, so without it the entry's next install would answer to the id
+/// recorded for this one; every reader takes the first entry naming an
+/// install, so the line that stays answers nothing.
+fn find_target(xml: &str, fields: &UpdateFields<'_>) -> Result<Option<Target>> {
+    let resolve = |file: &str| utils::normalize_installed_path(file, fields.install_dirs);
+    let wanted = resolve(&fields.installed_path.to_string_lossy());
     let entries = installed_files_by_entry(xml)?;
 
-    let exact = entries.iter().enumerate().find_map(|(entry, files)| {
+    let listed = entries.iter().enumerate().find_map(|(entry, files)| {
         files
             .iter()
-            .position(|file| utils::normalize_installed_path(file) == wanted)
-            .map(|ordinal| (entry, ordinal + 1))
+            .enumerate()
+            .find(|(_, file)| !file.is_empty())
+            .filter(|(_, file)| !has_parent_step(file) && resolve(file) == wanted)
+            .map(|(index, _)| (entry, index))
     });
-    if exact.is_some() || !name_fallback {
-        return Ok(exact);
-    }
-
-    let mut named = entries.iter().enumerate().filter_map(|(entry, files)| {
-        files
-            .iter()
-            .position(|file| file.split('/').any(|segment| segment == directory_name))
-            .map(|ordinal| (entry, ordinal + 1))
-    });
-    let Some(first) = named.next() else {
+    let fallback = if listed.is_some() || !fields.name_fallback {
+        None
+    } else {
+        name_fallback(&entries, fields)
+    };
+    let found = listed.or_else(|| fallback.as_ref().map(|(entry, index, _)| (*entry, *index)));
+    let Some((entry, index)) = found else {
         return Ok(None);
     };
-    if named.next().is_some() {
+    let fallback_install = fallback.map(|(_, _, install)| install);
+
+    let same = |file: &str| {
+        resolve(file) == wanted
+            || fallback_install.as_ref().is_some_and(|install| {
+                named_install(file, fields.directory_name).as_ref() == Some(install)
+            })
+    };
+    let mut target = Target {
+        entry: Some(entry),
+        file: Some(index + 1),
+        duplicates: Vec::new(),
+        duplicate_entries: Vec::new(),
+    };
+    for (other, files) in entries.iter().enumerate() {
+        let opening = files.iter().position(|file| !file.is_empty());
+        if other != entry
+            && opening.is_some()
+            && files
+                .iter()
+                .filter(|file| !file.is_empty())
+                .all(|file| same(file))
+        {
+            target.duplicate_entries.push(other);
+            continue;
+        }
+        for (other_index, file) in files.iter().enumerate() {
+            if Some(other_index) != opening && same(file) {
+                target.duplicates.push((other, other_index + 1));
+            }
+        }
+    }
+    Ok(Some(target))
+}
+
+/// The entry line that records the install the name fallback resolves, and the
+/// install, when one entry's first `installedfile` names it.
+fn name_fallback(
+    entries: &[Vec<String>],
+    fields: &UpdateFields<'_>,
+) -> Option<(usize, usize, PathBuf)> {
+    let install = name_fallback_install(entries, fields)?;
+    entries.iter().enumerate().find_map(|(entry, files)| {
+        let (index, file) = files
+            .iter()
+            .enumerate()
+            .find(|(_, file)| !file.is_empty())?;
+        (!has_parent_step(file)
+            && named_install(file, fields.directory_name).as_ref() == Some(&install))
+        .then(|| (entry, index, install.clone()))
+    })
+}
+
+/// The install every `installedfile` naming `directory_name` names, those
+/// holding a `..` step aside, when they agree on one and it is this update's
+/// own or no component of this run: a same-named component under another
+/// install folder keeps its record.
+fn name_fallback_install(entries: &[Vec<String>], fields: &UpdateFields<'_>) -> Option<PathBuf> {
+    let mut install: Option<PathBuf> = None;
+    for file in entries.iter().flatten() {
+        let Some(named) = named_install(file, fields.directory_name) else {
+            continue;
+        };
+        if has_parent_step(file) {
+            continue;
+        }
+        match &install {
+            Some(known) if *known != named => return None,
+            Some(_) => {}
+            None => install = Some(named),
+        }
+    }
+    install.filter(|install| {
+        *install == utils::normalize_path(fields.installed_path)
+            || !fields.install_dirs.holds(install)
+    })
+}
+
+/// The document with every line recording `fields`' install dropped from an
+/// entry whose first `installedfile` names another install, or `None` when no
+/// line records it there: the entry keeps its own record and fields, and the
+/// caller appends this install's own.
+///
+/// Only a line discovery would read records the install: one with no `..`
+/// step, resolving to its install root or naming the directory name the name
+/// fallback matched. A line spelling a `..` step names no component to either
+/// reader, so it stays as it is.
+pub(super) fn drop_stale_lines(xml: &str, fields: &UpdateFields<'_>) -> Result<Option<String>> {
+    let resolve = |file: &str| utils::normalize_installed_path(file, fields.install_dirs);
+    let wanted = resolve(&fields.installed_path.to_string_lossy());
+    let entries = installed_files_by_entry(xml)?;
+    let named = if fields.name_fallback {
+        name_fallback_install(&entries, fields)
+    } else {
+        None
+    };
+    let mut duplicates = Vec::new();
+    for (entry, files) in entries.iter().enumerate() {
+        for (index, file) in files.iter().enumerate() {
+            if has_parent_step(file) {
+                continue;
+            }
+            let records = resolve(file) == wanted
+                || named.as_ref().is_some_and(|install| {
+                    named_install(file, fields.directory_name).as_ref() == Some(install)
+                });
+            if records {
+                duplicates.push((entry, index + 1));
+            }
+        }
+    }
+    if duplicates.is_empty() {
         return Ok(None);
     }
-    Ok(Some(first))
+    let target = Target {
+        entry: None,
+        file: None,
+        duplicates,
+        duplicate_entries: Vec::new(),
+    };
+    rewrite_with_updates(xml, &target, fields)
+}
+
+/// Whether `file` takes a `..` step, which discovery refuses an entry for.
+fn has_parent_step(file: &str) -> bool {
+    Path::new(file)
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+}
+
+/// The install a name-fallback line names: the deepest folder on its path
+/// called `directory_name`, normalized, or `None` when no segment is.
+fn named_install(file: &str, directory_name: &str) -> Option<PathBuf> {
+    Path::new(file)
+        .ancestors()
+        .find(|ancestor| {
+            ancestor
+                .file_name()
+                .is_some_and(|name| name == directory_name)
+        })
+        .map(utils::normalize_path)
 }
 
 /// Every `<stuff>` entry's `installedfile` values, in document order. An
@@ -486,6 +659,22 @@ fn installed_files_by_entry(xml: &str) -> Result<Vec<Vec<String>>> {
     Ok(entries)
 }
 
+/// Writes `event` to `writer`. A fn, not a closure: `Event` borrows from the
+/// caller's locals, and a closure would pin one lifetime across all call sites.
+fn write_event(writer: &mut Writer<Vec<u8>>, event: Event<'_>) -> Result<()> {
+    writer
+        .write_event(event)
+        .map_err(|e| parse_error(format!("serialization failed: {e}")))
+}
+
+/// Writes the whitespace `indent` holds back, if any.
+fn flush_indent(writer: &mut Writer<Vec<u8>>, indent: &mut Option<BytesText<'_>>) -> Result<()> {
+    match indent.take() {
+        Some(text) => write_event(writer, Event::Text(text)),
+        None => Ok(()),
+    }
+}
+
 /// Rewrites the registry XML, updating fields in the target entry.
 ///
 /// Every other event is written back exactly as read, so foreign entries stay
@@ -494,112 +683,140 @@ fn installed_files_by_entry(xml: &str) -> Result<Vec<Vec<String>>> {
 /// rewritten. A replaced element's whole content is replaced — whatever
 /// fragment count or nested markup its old value had, and whether it was
 /// self-closing — and only the `installedfile` that matched is rewritten;
-/// `uninstalledfile` never is.
+/// `uninstalledfile` never is. The other records of the install `target`
+/// names (duplicate `installedfile` lines and whole duplicate entries) are
+/// dropped with the whitespace that indents them. With no target entry,
+/// nothing is rewritten and only those records are dropped.
 fn rewrite_with_updates<'a>(
     xml: &str,
-    target: (usize, usize),
-    fields: &'a UpdateFields,
+    target: &Target,
+    fields: &'a UpdateFields<'_>,
 ) -> Result<Option<String>> {
-    let (target_entry, target_installed_file) = target;
     let mut reader = Reader::from_str(xml);
     let mut writer = Writer::new(Vec::new());
 
     let mut current_element = String::new();
     let mut entry_index: Option<usize> = None;
-    // the depth of the target `<stuff>` while the reader is inside it
+    // the depth of the `<stuff>`, and of the target one, the reader is inside
+    let mut entry_depth: Option<usize> = None;
     let mut target_depth: Option<usize> = None;
     let mut installed_ordinal = 0usize;
     let mut depth = 0usize;
     let mut replacing_at: Option<usize> = None;
     let mut replacement: Option<Cow<'a, str>> = None;
+    // the depth of a duplicate record dropped whole while the reader is in it
+    let mut dropping_at: Option<usize> = None;
+    // whitespace written only once the next event shows it does not indent a
+    // dropped record
+    let mut indent: Option<BytesText<'_>> = None;
     let mut closed = false;
-
-    // a fn, not a closure: Event borrows from the caller's locals, and a
-    // closure would pin one lifetime across all call sites
-    fn write(writer: &mut Writer<Vec<u8>>, event: Event<'_>) -> Result<()> {
-        writer
-            .write_event(event)
-            .map_err(|e| parse_error(format!("serialization failed: {e}")))
-    }
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 depth += 1;
-                if replacing_at.is_some() {
+                if replacing_at.is_some() || dropping_at.is_some() {
                     continue;
                 }
                 current_element.clear();
                 current_element.push_str(e.name().as_ref());
                 if current_element == "stuff" {
-                    entry_index = Some(entry_index.map_or(0, |index| index + 1));
+                    let index = entry_index.map_or(0, |index| index + 1);
+                    entry_index = Some(index);
                     installed_ordinal = 0;
-                    if entry_index == Some(target_entry) {
+                    if target.drops_entry(index) {
+                        indent = None;
+                        dropping_at = Some(depth);
+                        continue;
+                    }
+                    entry_depth = Some(depth);
+                    if Some(index) == target.entry {
                         target_depth = Some(depth);
                     }
-                } else if target_depth.is_some() {
-                    let replace = if current_element == "installedfile" {
+                } else if let (Some(index), Some(_)) = (entry_index, entry_depth) {
+                    if current_element == "installedfile" {
                         installed_ordinal += 1;
-                        installed_ordinal == target_installed_file
-                    } else {
-                        get_field_replacement(&current_element, fields).is_some()
-                    };
+                        if target.drops_file(index, installed_ordinal) {
+                            indent = None;
+                            dropping_at = Some(depth);
+                            continue;
+                        }
+                    }
+                    let replace = target_depth.is_some()
+                        && if current_element == "installedfile" {
+                            Some(installed_ordinal) == target.file
+                        } else {
+                            get_field_replacement(&current_element, fields).is_some()
+                        };
                     if replace {
                         replacement = get_field_replacement(&current_element, fields);
                         replacing_at = Some(depth);
                     }
                 }
-                write(&mut writer, Event::Start(e))?;
+                flush_indent(&mut writer, &mut indent)?;
+                write_event(&mut writer, Event::Start(e))?;
             }
             Ok(Event::Empty(e)) => {
-                if replacing_at.is_some() {
+                if replacing_at.is_some() || dropping_at.is_some() {
                     continue;
                 }
                 current_element.clear();
                 current_element.push_str(e.name().as_ref());
-                let in_target = target_depth.is_some() && current_element != "stuff";
-                let replace = in_target
-                    && if current_element == "installedfile" {
+                let replace = match (entry_index, entry_depth) {
+                    (Some(index), Some(_)) if current_element == "installedfile" => {
                         installed_ordinal += 1;
-                        installed_ordinal == target_installed_file
-                    } else {
-                        get_field_replacement(&current_element, fields).is_some()
-                    };
+                        if target.drops_file(index, installed_ordinal) {
+                            indent = None;
+                            continue;
+                        }
+                        target_depth.is_some() && Some(installed_ordinal) == target.file
+                    }
+                    _ => {
+                        target_depth.is_some()
+                            && current_element != "stuff"
+                            && get_field_replacement(&current_element, fields).is_some()
+                    }
+                };
+                flush_indent(&mut writer, &mut indent)?;
                 if !replace {
-                    write(&mut writer, Event::Empty(e))?;
+                    write_event(&mut writer, Event::Empty(e))?;
                     continue;
                 }
                 let value = get_field_replacement(&current_element, fields);
                 let end = BytesEnd::new(current_element.clone());
-                write(&mut writer, Event::Start(e))?;
+                write_event(&mut writer, Event::Start(e))?;
                 if let Some(value) = value {
-                    write(&mut writer, Event::Text(BytesText::new(&value)))?;
+                    write_event(&mut writer, Event::Text(BytesText::new(&value)))?;
                 }
-                write(&mut writer, Event::End(end))?;
+                write_event(&mut writer, Event::End(end))?;
             }
             Ok(Event::Text(e)) => {
-                if replacing_at.is_none() {
-                    write(&mut writer, Event::Text(e))?;
+                if replacing_at.is_some() || dropping_at.is_some() {
+                    continue;
                 }
-            }
-            Ok(Event::CData(e)) => {
-                if replacing_at.is_none() {
-                    write(&mut writer, Event::CData(e))?;
-                }
-            }
-            Ok(Event::GeneralRef(e)) => {
-                if replacing_at.is_none() {
-                    write(&mut writer, Event::GeneralRef(e))?;
+                flush_indent(&mut writer, &mut indent)?;
+                if e.bytes().all(|byte| byte.is_ascii_whitespace()) {
+                    indent = Some(e);
+                } else {
+                    write_event(&mut writer, Event::Text(e))?;
                 }
             }
             Ok(Event::End(e)) => {
                 let is_root = e.name().as_ref() == "hotnewstuffregistry";
                 let closes_target = target_depth == Some(depth);
+                let closes_entry = entry_depth == Some(depth);
                 let closes_replacement = replacing_at == Some(depth);
+                let closes_dropped = dropping_at == Some(depth);
                 depth = depth.saturating_sub(1);
+                if dropping_at.is_some() {
+                    if closes_dropped {
+                        dropping_at = None;
+                    }
+                    continue;
+                }
                 if closes_replacement {
                     if let Some(value) = replacement.take() {
-                        write(&mut writer, Event::Text(BytesText::new(&value)))?;
+                        write_event(&mut writer, Event::Text(BytesText::new(&value)))?;
                     }
                     replacing_at = None;
                 }
@@ -609,15 +826,23 @@ fn rewrite_with_updates<'a>(
                 if closes_target {
                     target_depth = None;
                 }
+                if closes_entry {
+                    entry_depth = None;
+                }
                 if is_root {
                     closed = true;
                 }
-                write(&mut writer, Event::End(e))?;
+                flush_indent(&mut writer, &mut indent)?;
+                write_event(&mut writer, Event::End(e))?;
             }
-            Ok(Event::Eof) => break,
+            Ok(Event::Eof) => {
+                flush_indent(&mut writer, &mut indent)?;
+                break;
+            }
             Ok(event) => {
-                if replacing_at.is_none() {
-                    write(&mut writer, event)?;
+                if replacing_at.is_none() && dropping_at.is_none() {
+                    flush_indent(&mut writer, &mut indent)?;
+                    write_event(&mut writer, event)?;
                 }
             }
             Err(e) => return Err(parse_error(e.to_string())),
@@ -657,6 +882,16 @@ fn get_field_replacement<'a>(element_name: &str, fields: &'a UpdateFields) -> Op
 mod tests {
     use super::*;
 
+    /// No install folder known: every `installedfile` names itself.
+    static NO_DIRS: std::sync::LazyLock<utils::InstallDirs> =
+        std::sync::LazyLock::new(utils::InstallDirs::default);
+
+    /// The wallpaper install folders below the data root `/d`, built from no
+    /// host directory.
+    fn wallpaper_dirs() -> utils::InstallDirs {
+        utils::InstallDirs::system(ComponentType::Wallpaper, &[PathBuf::from("/d")])
+    }
+
     fn new_entry(installed_path: &Path) -> NewEntry<'_> {
         NewEntry {
             name: "Fake & Caf<é>",
@@ -679,6 +914,7 @@ mod tests {
             installed_path,
             release_date: "2026-02-02",
             name_fallback: true,
+            install_dirs: &NO_DIRS,
         }
     }
 
@@ -836,6 +1072,7 @@ mod tests {
             installed_path: Path::new("/usr/share/color-schemes/Fake.colors"),
             release_date: "2026-02-02",
             name_fallback: true,
+            install_dirs: &NO_DIRS,
         };
         let out = update_entry(xml, &fields).unwrap().unwrap();
 
@@ -914,6 +1151,61 @@ mod tests {
         );
     }
 
+    /// A registry entry whose `installedfile` reaches the install through a
+    /// `..` step is one discovery refuses, so no write picks the entry: the
+    /// update appends its own record and leaves that line as it is.
+    #[test]
+    fn a_system_write_appends_beside_an_installedfile_with_a_parent_step() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="112">
+    <name>Fake</name>
+    <version>1.0</version>
+    <installedfile>/d/wallpapers/F/../F/metadata.json</installedfile>
+    <id>111</id>
+  </stuff>
+</hotnewstuffregistry>
+"#;
+
+        let dirs = wallpaper_dirs();
+        let mut fields = update_fields("F", Path::new("/d/wallpapers/F"));
+        fields.install_dirs = &dirs;
+        fields.name_fallback = false;
+
+        assert_eq!(
+            update_entry(xml, &fields).unwrap(),
+            None,
+            "a system write rewrote an entry spelling its install with `..`"
+        );
+    }
+
+    /// The same line answers no user write either: the name fallback reads no
+    /// `..` step discovery refuses, so the update appends its own record
+    /// instead of rewriting the entry.
+    #[test]
+    fn a_user_write_appends_beside_an_installedfile_with_a_parent_step() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="112">
+    <name>Fake</name>
+    <version>1.0</version>
+    <installedfile>/d/wallpapers/F/../F/metadata.json</installedfile>
+    <id>111</id>
+  </stuff>
+</hotnewstuffregistry>
+"#;
+
+        let dirs = wallpaper_dirs();
+        let mut fields = update_fields("F", Path::new("/d/wallpapers/F"));
+        fields.install_dirs = &dirs;
+
+        assert_eq!(
+            update_entry(xml, &fields).unwrap(),
+            None,
+            "a user write rewrote an entry spelling its install with `..`"
+        );
+    }
+
     /// Two entries of this registry name one directory: no unique fallback, so
     /// the update appends instead of guessing which record is the stale one.
     #[test]
@@ -957,6 +1249,175 @@ mod tests {
         );
     }
 
+    /// Two entries of this registry name one install in spellings that do not
+    /// normalize to it (a moved data directory): they are one record of the
+    /// install, so the update rewrites the first and drops the second instead
+    /// of appending a third.
+    #[test]
+    fn update_rewrites_one_of_two_entries_naming_one_moved_install() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="299">
+    <name>Fake</name>
+    <version>1.0</version>
+    <installedfile>/moved/share/plasma/wallpapers/FakeForest/metadata.json</installedfile>
+    <id>111</id>
+  </stuff>
+  <stuff category="299">
+    <name>Fake again</name>
+    <version>0.9</version>
+    <installedfile>/moved/share/plasma/wallpapers/FakeForest/*</installedfile>
+    <id>222</id>
+  </stuff>
+</hotnewstuffregistry>
+"#;
+        let install_dirs = wallpaper_dirs();
+        let mut fields = update_fields("FakeForest", Path::new("/d/wallpapers/FakeForest"));
+        fields.component_type = ComponentType::Wallpaper;
+        fields.install_dirs = &install_dirs;
+
+        let out = update_entry(xml, &fields).unwrap().unwrap();
+
+        let parsed = parse_raw_entries(&out).unwrap();
+        assert_eq!(parsed.len(), 1, "the update kept a second record:\n{out}");
+        assert_eq!(parsed[0].id_text, "777");
+        assert_eq!(parsed[0].version, "2.0");
+        assert_eq!(
+            parsed[0].installed_files,
+            vec!["/d/wallpapers/FakeForest/metadata.json"]
+        );
+    }
+
+    /// The user install folders of `component_type` for a home `/h`, a config
+    /// directory `/c` and a data directory `/d`, built from no host directory.
+    fn user_dirs(component_type: ComponentType) -> utils::InstallDirs {
+        let [data, config, home] = ["/d", "/c", "/h"].map(PathBuf::from);
+        utils::InstallDirs::user_between(
+            component_type,
+            &[data.clone(), config.clone(), home.clone()],
+            &home,
+            &config,
+            &data,
+        )
+    }
+
+    /// Two themes of one name, one in the home directory's `.icons` and one in
+    /// the data directory, are two components of one run: an update of the one
+    /// no entry lists never takes the other's entry by name, nor drops its line.
+    #[test]
+    fn an_update_never_takes_the_entry_of_a_live_install_of_the_same_name() {
+        for component_type in [ComponentType::IconTheme, ComponentType::CursorTheme] {
+            let dirs = user_dirs(component_type);
+            for (listed, updated) in [("/h/.icons/F", "/d/icons/F"), ("/d/icons/F", "/h/.icons/F")]
+            {
+                let xml = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="132">
+    <name>F</name>
+    <version>1.0</version>
+    <installedfile>{listed}/*</installedfile>
+    <id>42</id>
+  </stuff>
+</hotnewstuffregistry>
+"#
+                );
+                let mut fields = update_fields("F", Path::new(updated));
+                fields.component_type = component_type;
+                fields.install_dirs = &dirs;
+
+                assert_eq!(
+                    update_entry(&xml, &fields).unwrap(),
+                    None,
+                    "{component_type}: updating {updated} rewrote the entry of {listed}"
+                );
+                assert_eq!(
+                    drop_stale_lines(&xml, &fields).unwrap(),
+                    None,
+                    "{component_type}: updating {updated} dropped the line of {listed}"
+                );
+            }
+        }
+    }
+
+    /// An entry whose first line names a file inside the install belongs to the
+    /// install, which is a live component: the update rewrites that entry
+    /// instead of appending a second record.
+    #[test]
+    fn update_rewrites_the_entry_naming_a_file_inside_the_install() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="299">
+    <name>F</name>
+    <version>1.0</version>
+    <installedfile>/d/wallpapers/F/extra.png</installedfile>
+    <id>42</id>
+  </stuff>
+</hotnewstuffregistry>
+"#;
+        let install_dirs = wallpaper_dirs();
+        let mut fields = update_fields("F", Path::new("/d/wallpapers/F"));
+        fields.component_type = ComponentType::Wallpaper;
+        fields.install_dirs = &install_dirs;
+
+        let out = update_entry(xml, &fields).unwrap().unwrap();
+
+        let parsed = parse_raw_entries(&out).unwrap();
+        assert_eq!(parsed.len(), 1, "{out}");
+        assert_eq!(parsed[0].id_text, "777");
+        assert_eq!(
+            parsed[0].installed_files,
+            vec!["/d/wallpapers/F/metadata.json"]
+        );
+    }
+
+    /// The line that opens another entry says whose store id the entry holds:
+    /// dropping it would hand that id to the entry's next install, so it stays
+    /// while the entry names anything else, whatever its spelling.
+    #[test]
+    fn update_keeps_the_line_that_opens_an_entry_naming_another_install_too() {
+        for opening in ["/d/wallpapers/B/*", "/d/wallpapers/X/../B/*"] {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="299">
+    <name>B</name>
+    <version>1.0</version>
+    <installedfile>/d/wallpapers/B/metadata.json</installedfile>
+    <id>111</id>
+  </stuff>
+  <stuff category="299">
+    <name>B and C</name>
+    <version>1.0</version>
+    <installedfile>{opening}</installedfile>
+    <installedfile>/d/wallpapers/C/*</installedfile>
+    <id>111</id>
+  </stuff>
+</hotnewstuffregistry>
+"#
+            );
+            let install_dirs = wallpaper_dirs();
+            for name_fallback in [true, false] {
+                let mut fields = update_fields("B", Path::new("/d/wallpapers/B"));
+                fields.component_type = ComponentType::Wallpaper;
+                fields.install_dirs = &install_dirs;
+                fields.name_fallback = name_fallback;
+
+                let out = update_entry(&xml, &fields).unwrap().unwrap();
+
+                let parsed = parse_raw_entries(&out).unwrap();
+                assert_eq!(parsed.len(), 2, "{out}");
+                assert_eq!(parsed[0].id_text, "777");
+                assert_eq!(parsed[1].id_text, "111");
+                assert_eq!(
+                    parsed[1].installed_files,
+                    vec![opening, "/d/wallpapers/C/*"],
+                    "name fallback {name_fallback}"
+                );
+            }
+        }
+    }
+
     /// A pretty-printed `installedfile` carries whitespace inside the element:
     /// the write side trims it as the read side does, so it rewrites the entry
     /// instead of appending a duplicate.
@@ -977,37 +1438,122 @@ mod tests {
         assert_eq!(parsed[0].version, "2.0");
     }
 
+    /// Every other record of the install, whatever its spelling, goes: a
+    /// duplicate line in the entry, a second entry that names nothing else (an
+    /// empty line names nothing), and the later line of an entry another
+    /// install opens. The first entry keeps its other file, and every other
+    /// entry stays byte for byte, one this install opens for another included.
     #[test]
-    fn update_replaces_the_installedfile_that_matched() {
+    fn update_drops_every_other_record_of_the_install_with_its_indentation() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <hotnewstuffregistry>
-  <stuff category="112">
-    <name>Target</name>
+  <stuff category="299">
+    <name>Foreign</name>
+    <installedfile>/d/wallpapers/G/metadata.json</installedfile>
+    <id>1</id>
+  </stuff>
+  <stuff category="299">
+    <name>F</name>
     <version>1.0</version>
-    <installedfile>/home/u/target/Target.png</installedfile>
-    <installedfile>/home/u/target/Target.colors</installedfile>
-    <uninstalledfile>/home/u/gone/Old.colors</uninstalledfile>
-    <id>222</id>
+    <installedfile>/d/wallpapers/F/metadata.json/metadata.json</installedfile>
+    <installedfile>/d/wallpapers/F/extra.png</installedfile>
+    <installedfile>/d/wallpapers/F/metadata.json</installedfile>
+    <id>2</id>
+  </stuff>
+  <stuff category="299">
+    <name>F again</name>
+    <version>0.9</version>
+    <installedfile>/d/wallpapers/F/*</installedfile>
+    <id>3</id>
+  </stuff>
+  <stuff category="299">
+    <name>F after an empty line</name>
+    <installedfile></installedfile>
+    <installedfile>/d/wallpapers/F/*</installedfile>
+    <id>5</id>
+  </stuff>
+  <stuff category="299">
+    <name>Mixed</name>
+    <installedfile>/d/wallpapers/F</installedfile>
+    <installedfile>/d/wallpapers/H/*</installedfile>
+    <id>4</id>
+  </stuff>
+  <stuff category="299">
+    <name>Mixed later</name>
+    <installedfile>/d/wallpapers/K/*</installedfile>
+    <installedfile>/d/wallpapers/F</installedfile>
+    <id>6</id>
   </stuff>
 </hotnewstuffregistry>
 "#;
+        let install_dirs = wallpaper_dirs();
+        let mut fields = update_fields("F", Path::new("/d/wallpapers/F"));
+        fields.component_type = ComponentType::Wallpaper;
+        fields.install_dirs = &install_dirs;
 
-        let out = update_entry(
-            xml,
-            &update_fields("Target.colors", Path::new("/home/u/target/replacement")),
-        )
-        .unwrap()
-        .unwrap();
+        let out = update_entry(xml, &fields).unwrap().unwrap();
 
-        let parsed = parse_raw_entries(&out).unwrap();
         assert_eq!(
-            parsed[0].installed_files,
-            vec![
-                "/home/u/target/Target.png",
-                "/home/u/target/replacement/metadata.json"
-            ]
+            out,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="299">
+    <name>Foreign</name>
+    <installedfile>/d/wallpapers/G/metadata.json</installedfile>
+    <id>1</id>
+  </stuff>
+  <stuff category="299">
+    <name>F</name>
+    <version>2.0</version>
+    <installedfile>/d/wallpapers/F/metadata.json</installedfile>
+    <installedfile>/d/wallpapers/F/extra.png</installedfile>
+    <id>777</id>
+  </stuff>
+  <stuff category="299">
+    <name>Mixed</name>
+    <installedfile>/d/wallpapers/F</installedfile>
+    <installedfile>/d/wallpapers/H/*</installedfile>
+    <id>4</id>
+  </stuff>
+  <stuff category="299">
+    <name>Mixed later</name>
+    <installedfile>/d/wallpapers/K/*</installedfile>
+    <id>6</id>
+  </stuff>
+</hotnewstuffregistry>
+"#
         );
-        assert_eq!(parsed[0].uninstalled_files, vec!["/home/u/gone/Old.colors"]);
+    }
+
+    /// An entry recording two installs answers no update of the one its first
+    /// line does not name: neither writer rewrites it, so the update appends
+    /// its own record and drops the later line.
+    #[test]
+    fn a_two_install_entry_is_no_target_for_the_install_its_first_line_does_not_name() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="285">
+    <name>Other</name>
+    <version>1.0</version>
+    <installedfile>/d/plasma/plasmoids/A/metadata.json</installedfile>
+    <installedfile>/d/plasma/plasmoids/B/metadata.json</installedfile>
+    <id>111</id>
+  </stuff>
+</hotnewstuffregistry>
+"#;
+        let dirs = utils::InstallDirs::system(ComponentType::PlasmaWidget, &[PathBuf::from("/d")]);
+        for name_fallback in [true, false] {
+            let mut fields = update_fields("B", Path::new("/d/plasma/plasmoids/B"));
+            fields.component_type = ComponentType::PlasmaWidget;
+            fields.install_dirs = &dirs;
+            fields.name_fallback = name_fallback;
+
+            assert_eq!(
+                update_entry(xml, &fields).unwrap(),
+                None,
+                "a writer rewrote an entry naming another install first (name fallback {name_fallback})"
+            );
+        }
     }
 
     #[test]

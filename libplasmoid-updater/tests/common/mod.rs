@@ -90,6 +90,11 @@ impl Sandbox {
         self.root.path().join("home")
     }
 
+    /// The sandbox's `XDG_CONFIG_HOME`, a run root of its own.
+    pub(crate) fn xdg_config_home(&self) -> PathBuf {
+        self.root.path().join("config")
+    }
+
     /// The sandbox's `XDG_CACHE_HOME`, where backups land.
     pub fn cache_dir(&self) -> PathBuf {
         self.root.path().join("cache")

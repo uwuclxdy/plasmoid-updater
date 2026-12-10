@@ -86,10 +86,11 @@ fn absolute_normalized(path: &Path) -> PathBuf {
 
 /// Where this run's records may sit, and the backup base they must name.
 ///
-/// The places are this run's type directories plus the directory of every
-/// component the KNewStuff registries this run reads name, compared after
+/// The places are this run's type directories, the directory each of them sits
+/// in, and the directory of every install path the KNewStuff registries this
+/// run reads name below its roots, a component's or not, compared after
 /// [`normalize_path`], so a record a run under another `XDG_DATA_HOME` left
-/// beside a registered component is still found. A component nothing registers
+/// beside a registered install is still found. A component nothing registers
 /// outside the type directories has no record: no reader looks there, and the
 /// writer installs it unprotected.
 pub(crate) struct RecordSites {
@@ -109,12 +110,17 @@ impl RecordSites {
     /// The sites a run in this mode reads and writes, from the environment
     /// and the registries; it reads the disk only.
     pub(crate) fn scan(system: bool) -> Self {
+        Self::scan_from(system, crate::registry::registered_paths(system))
+    }
+
+    /// [`Self::scan`] over the registry paths and unread sources a caller
+    /// scanned, so a test builds them from the values it sets.
+    fn scan_from(system: bool, registered: crate::registry::Registered) -> Self {
         let base = if system {
             system_backup_base_dir()
         } else {
             absolute_normalized(&user_backup_base_dir())
         };
-        let registered = crate::registry::registered_paths(system);
         let mut sites = Self {
             dirs: Vec::new(),
             unread_registries: registered.unread,
@@ -122,6 +128,11 @@ impl RecordSites {
             system,
         };
         for dir in recover_dirs(system) {
+            // An earlier release could read a type's folder itself as a
+            // component, and its record of that folder sits in the parent.
+            if let Some(parent) = dir.parent() {
+                sites.add(parent.to_path_buf());
+            }
             sites.add(dir);
         }
         for component in registered.paths {
@@ -1214,6 +1225,58 @@ mod tests {
         assert!(lines.iter().any(|line| line == expected), "{lines:?}");
     }
 
+    /// A registry entry naming a metadata-named install straight in a run root
+    /// keeps the record site an earlier release's own scan kept: that release
+    /// dropped one metadata segment and read the result as the component, so
+    /// its record sits beside that result; for a bare root entry or one
+    /// metadata segment that result is the root itself, in the root's parent
+    /// directory.
+    #[test]
+    fn a_record_beside_a_metadata_named_root_install_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let knewstuff = root.join("knewstuff3");
+        std::fs::create_dir_all(&knewstuff).unwrap();
+        let entry = |path: &Path| {
+            format!(
+                "  <stuff category=\"299\">\n    <name>F</name>\n    <installedfile>{}</installedfile>\n  </stuff>\n",
+                path.display()
+            )
+        };
+        std::fs::write(
+            knewstuff.join("wallpaper.knsregistry"),
+            format!(
+                "<hotnewstuffregistry>\n{}{}{}</hotnewstuffregistry>\n",
+                entry(&root),
+                entry(&root.join("metadata.json")),
+                entry(&root.join("metadata.json/metadata.json")),
+            ),
+        )
+        .unwrap();
+        let registered = crate::registry::system_registered(
+            std::slice::from_ref(&root),
+            &["wallpaper.knsregistry"],
+            |_| crate::paths::Trust::Trusted,
+        );
+        let nested = root.join("metadata.json");
+
+        assert_eq!(
+            registered.paths,
+            vec![root.clone(), root.clone(), nested.clone()],
+            "the base-era install paths were lost"
+        );
+        let sites = RecordSites::scan_from(true, registered);
+
+        assert!(
+            sites.covers(&root),
+            "the root's parent directory is no record site"
+        );
+        assert!(
+            sites.covers(&nested),
+            "the root directory is no record site"
+        );
+    }
+
     /// A trusted system `knewstuff3` the run cannot search hides every
     /// registry in it: the record scan names the directory once, as the user
     /// side does, and asks the trust check about no registry file under it.
@@ -2293,7 +2356,7 @@ mod tests {
             assert_eq!(
                 lines,
                 [
-                    "record: \"S\": installing it unprotected: its install record could not be confirmed written (sudo tee timed out after 1 s), so if this run is killed mid-install, a later run may not be able to restore it"
+                    "record: \"S\": installing it unprotected: its install record could not be confirmed written (sudo tee timed out after 5 s), so if this run is killed mid-install, a later run may not be able to restore it"
                 ]
             );
             std::fs::write(root.join("done"), b"ok").unwrap();
@@ -2315,7 +2378,7 @@ mod tests {
              exec sleep 30 3<&- ;;\n\
              *) exec \"$@\" ;;\n\
              esac\n",
-            &[("PU_TEST_PRIVILEGED_TIMEOUT_MS", "1000")],
+            &[("PU_TEST_PRIVILEGED_TIMEOUT_MS", "5000")],
         );
         let tee_pid = child.root.join("tee.pid");
         let late_tee = std::fs::read_to_string(&tee_pid)
@@ -2390,7 +2453,7 @@ mod tests {
             assert_eq!(
                 failure.message,
                 format!(
-                    "updated, but its install record {}, if the timed-out write left one, could not be removed (sudo timed out after 1 s), so the KNewStuff registry was not updated; delete that record by hand if it exists, or the next update that can read and write its directory first puts the old version back from its backup",
+                    "updated, but its install record {}, if the timed-out write left one, could not be removed (sudo timed out after 5 s), so the KNewStuff registry was not updated; delete that record by hand if it exists, or the next update that can read and write its directory first puts the old version back from its backup",
                     record_path(&component).display()
                 )
             );
@@ -2402,7 +2465,7 @@ mod tests {
             "installer::record::tests",
             TEST,
             "echo $$ >> \"$PU_BACKUP_ROOT/sudo.pids\"\nexec sleep 30\n",
-            &[("PU_TEST_PRIVILEGED_TIMEOUT_MS", "1000")],
+            &[("PU_TEST_PRIVILEGED_TIMEOUT_MS", "5000")],
         );
         let pids: Vec<i32> = std::fs::read_to_string(child.root.join("sudo.pids"))
             .unwrap_or_default()
@@ -2597,7 +2660,7 @@ mod tests {
             "installer::record::tests",
             TEST,
             "echo $$ >> \"$PU_BACKUP_ROOT/sudo.pids\"\nexec sleep 30\n",
-            &[("PU_TEST_PRIVILEGED_TIMEOUT_MS", "1000")],
+            &[("PU_TEST_PRIVILEGED_TIMEOUT_MS", "5000")],
         );
         let pids: Vec<i32> = std::fs::read_to_string(child.root.join("sudo.pids"))
             .unwrap_or_default()
