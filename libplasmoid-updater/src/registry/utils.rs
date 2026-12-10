@@ -249,10 +249,12 @@ fn normalized(roots: &[PathBuf]) -> Vec<PathBuf> {
 /// Determines the correct registry path for the installedfile element.
 ///
 /// A cursor theme records `<dir>/*`: its installed files are the cursors, and
-/// the theme carries no `metadata.json`. A directory records its
-/// `metadata.json`, unless its own name is a metadata file's name: it then
-/// records itself, so no `installedfile` this writes holds a metadata name
-/// above its last segment, the nested spelling an earlier release left.
+/// the theme carries no `metadata.json`. A directory wallpaper records
+/// `<dir>/*` too, the spelling KNewStuff writes for one, and a directory of
+/// any other type records its `metadata.json`. A file records itself, and so
+/// does a directory named like a metadata file, so no line this writes for a
+/// type other than a cursor theme holds a metadata name above its last
+/// segment, the nested spelling an earlier release left.
 pub(super) fn registry_installed_file_path(
     installed_path: &Path,
     component_type: ComponentType,
@@ -261,10 +263,12 @@ pub(super) fn registry_installed_file_path(
         return format!("{}/*", installed_path.to_string_lossy());
     }
     if installed_path.is_file() || installed_path.file_name().is_some_and(is_metadata_name) {
-        installed_path.to_string_lossy().to_string()
-    } else {
-        format!("{}/metadata.json", installed_path.to_string_lossy())
+        return installed_path.to_string_lossy().to_string();
     }
+    if component_type == ComponentType::Wallpaper {
+        return format!("{}/*", installed_path.to_string_lossy());
+    }
+    format!("{}/metadata.json", installed_path.to_string_lossy())
 }
 
 /// Extracts date part from ISO timestamp.
@@ -303,7 +307,7 @@ pub(super) fn normalize_installed_path(
     installed_file: &str,
     install_dirs: &InstallDirs,
 ) -> PathBuf {
-    let path = Path::new(installed_file.trim_end_matches("/*"));
+    let path = Path::new(installed_file.strip_suffix("/*").unwrap_or(installed_file));
     normalize_path(&install_dirs.resolve(path))
 }
 
@@ -589,8 +593,11 @@ mod tests {
         );
     }
 
+    /// A directory wallpaper records KNewStuff's own `<dir>/*`, as a cursor
+    /// theme does. A directory of any other type records its `metadata.json`;
+    /// a file, or a directory named like a metadata file, records itself.
     #[test]
-    fn a_directory_records_its_metadata_json_unless_it_is_named_like_one() {
+    fn a_directory_wallpaper_records_knewstuffs_wildcard() {
         let dir = tempfile::tempdir().unwrap();
         let package = dir.path().join("F");
         let named = dir.path().join("metadata.json");
@@ -601,6 +608,10 @@ mod tests {
 
         assert_eq!(
             registry_installed_file_path(&package, ComponentType::Wallpaper),
+            format!("{}/*", package.display())
+        );
+        assert_eq!(
+            registry_installed_file_path(&package, ComponentType::PlasmaWidget),
             format!("{}/metadata.json", package.display())
         );
         assert_eq!(

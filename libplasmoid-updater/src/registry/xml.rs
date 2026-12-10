@@ -62,7 +62,7 @@ impl RawEntry {
     pub(super) fn first_installed_path(&self) -> Option<PathBuf> {
         self.installed_files
             .first()
-            .map(|f| PathBuf::from(f.trim_end_matches("/*")))
+            .map(|f| PathBuf::from(f.strip_suffix("/*").unwrap_or(f)))
     }
 
     /// Records one finished element's text into the field it names.
@@ -1284,7 +1284,7 @@ mod tests {
         assert_eq!(parsed[0].version, "2.0");
         assert_eq!(
             parsed[0].installed_files,
-            vec!["/d/wallpapers/FakeForest/metadata.json"]
+            vec!["/d/wallpapers/FakeForest/*"]
         );
     }
 
@@ -1365,10 +1365,7 @@ mod tests {
         let parsed = parse_raw_entries(&out).unwrap();
         assert_eq!(parsed.len(), 1, "{out}");
         assert_eq!(parsed[0].id_text, "777");
-        assert_eq!(
-            parsed[0].installed_files,
-            vec!["/d/wallpapers/F/metadata.json"]
-        );
+        assert_eq!(parsed[0].installed_files, vec!["/d/wallpapers/F/*"]);
     }
 
     /// The line that opens another entry says whose store id the entry holds:
@@ -1505,7 +1502,7 @@ mod tests {
   <stuff category="299">
     <name>F</name>
     <version>2.0</version>
-    <installedfile>/d/wallpapers/F/metadata.json</installedfile>
+    <installedfile>/d/wallpapers/F/*</installedfile>
     <installedfile>/d/wallpapers/F/extra.png</installedfile>
     <id>777</id>
   </stuff>

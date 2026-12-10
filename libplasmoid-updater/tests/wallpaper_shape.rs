@@ -300,8 +300,8 @@ fn elements(xml: &str, tag: &str) -> Vec<String> {
 }
 
 /// The registry holds one wallpaper entry at `NEW_VERSION` whose one
-/// `installedfile` names `path`, in one of the spellings KNewStuff and the
-/// updater record a component by.
+/// `installedfile` is the line the updater records `path` by: `<dir>/*` for a
+/// directory, the path itself for a file.
 fn assert_registry_names(sandbox: &Sandbox, path: &Path) {
     let registry = registry(sandbox);
     assert_eq!(
@@ -314,16 +314,15 @@ fn assert_registry_names(sandbox: &Sandbox, path: &Path) {
         [NEW_VERSION],
         "the entry's version: {registry}"
     );
-    let installed = elements(&registry, "installedfile");
-    let named = [
-        path.display().to_string(),
-        format!("{}/metadata.json", path.display()),
-        format!("{}/*", path.display()),
-    ];
-    assert!(
-        installed.len() == 1 && named.contains(&installed[0]),
-        "the entry does not name {}: {registry}",
-        path.display()
+    let line = if path.is_dir() {
+        format!("{}/*", path.display())
+    } else {
+        path.display().to_string()
+    };
+    assert_eq!(
+        elements(&registry, "installedfile"),
+        [line],
+        "the entry's line: {registry}"
     );
 }
 
@@ -1709,6 +1708,110 @@ fn a_single_file_wallpaper_served_a_package_becomes_a_directory_at_its_path() {
     );
 }
 
+// --- the registry line the writer records for a directory ---
+
+/// A directory wallpaper's update records KNewStuff's own `<dir>/*` spelling,
+/// and the child's next check and `get_installed` still resolve that entry to
+/// the same component.
+#[test]
+fn a_directory_wallpaper_update_records_knewstuffs_wildcard() {
+    if let Some(child) = common::child() {
+        updates_in_place(child, WALLPAPER_DIR);
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let dir = install_package(&sandbox);
+    sandbox.run_child(
+        "a_directory_wallpaper_update_records_knewstuffs_wildcard",
+        &start_store("forest.png", PNG_2X1.to_vec()),
+    );
+    assert_eq!(
+        registry_entries(&sandbox),
+        [Entry {
+            id: WALLPAPER_ID.to_string(),
+            version: NEW_VERSION.to_string(),
+            files: vec![format!("{}/*", dir.display())],
+        }],
+        "the registry: {}",
+        registry(&sandbox)
+    );
+}
+
+/// A wallpaper folder named `*` is recorded as `<wallpapers>/*/*`, whose last
+/// `/*` alone is the registry's suffix: the next check and `get_installed`
+/// still find the folder itself.
+#[test]
+fn a_wallpaper_folder_named_like_the_wildcard_stays_listed() {
+    if let Some(child) = common::child() {
+        updates_in_place(child, "*");
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let dir = wallpapers(&sandbox).join("*");
+    json_package(&dir);
+    register(&sandbox, &format!("{}/metadata.json", dir.display()));
+    sandbox.run_child(
+        "a_wallpaper_folder_named_like_the_wildcard_stays_listed",
+        &start_store("forest.png", PNG_2X1.to_vec()),
+    );
+    assert_registry_names(&sandbox, &dir);
+}
+
+/// An entry an earlier release wrote for a directory wallpaper as
+/// `<dir>/metadata.json` still resolves to the wallpaper, and its next update
+/// rewrites that one entry in place to KNewStuff's `<dir>/*`: no second entry
+/// appears, the entry takes the store's fields, and a foreign entry stays byte
+/// for byte.
+#[test]
+fn an_earlier_releases_metadata_json_entry_is_rewritten_to_the_wildcard() {
+    if let Some(child) = common::child() {
+        updates_once(child);
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let dir = install_package(&sandbox);
+    let gone = format!("{}/gone.png", dir.display());
+    register_entries(
+        &sandbox,
+        &[
+            (999_302, "Gone", vec![gone.clone()]),
+            (
+                WALLPAPER_ID,
+                WALLPAPER_NAME,
+                vec![format!("{}/metadata.json", dir.display())],
+            ),
+        ],
+    );
+    let before = registry(&sandbox);
+    let foreign = format!("{}</stuff>", before.split("</stuff>").next().unwrap());
+    sandbox.run_child(
+        "an_earlier_releases_metadata_json_entry_is_rewritten_to_the_wildcard",
+        &start_store("forest.png", PNG_2X1.to_vec()),
+    );
+    assert!(
+        registry(&sandbox).starts_with(&foreign),
+        "the foreign entry changed: {}",
+        registry(&sandbox)
+    );
+    assert_eq!(
+        registry_entries(&sandbox),
+        [
+            Entry {
+                id: "999302".to_string(),
+                version: OLD_VERSION.to_string(),
+                files: vec![gone],
+            },
+            Entry {
+                id: WALLPAPER_ID.to_string(),
+                version: NEW_VERSION.to_string(),
+                files: vec![format!("{}/*", dir.display())],
+            },
+        ],
+        "the registry: {}",
+        registry(&sandbox)
+    );
+}
+
 // --- a wallpaper nested into its own metadata.json ---
 
 /// The entries of a desktop-only package directory: one image and its
@@ -1821,14 +1924,14 @@ fn registry_entries(sandbox: &Sandbox) -> Vec<Entry> {
         .collect()
 }
 
-/// The one entry the updater leaves for the wallpaper at `path`: its store
-/// id, `version`, and one `installedfile` in the spelling the writer gives a
-/// directory.
+/// The one entry the updater leaves for a directory wallpaper at `path`: its
+/// store id, `version`, and one `installedfile` in KNewStuff's `<dir>/*`
+/// spelling.
 fn repaired_entry(path: &Path, version: &str) -> Entry {
     Entry {
         id: WALLPAPER_ID.to_string(),
         version: version.to_string(),
-        files: vec![format!("{}/metadata.json", path.display())],
+        files: vec![format!("{}/*", path.display())],
     }
 }
 
@@ -2496,7 +2599,7 @@ fn an_entry_whose_first_installedfile_is_empty_is_the_one_rewritten() {
         [Entry {
             id: WALLPAPER_ID.to_string(),
             version: NEW_VERSION.to_string(),
-            files: vec![String::new(), format!("{}/metadata.json", dir.display())],
+            files: vec![String::new(), format!("{}/*", dir.display())],
         }],
         "the registry: {}",
         registry(&sandbox)
