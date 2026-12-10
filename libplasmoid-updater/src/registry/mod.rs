@@ -599,8 +599,8 @@ fn scan_system_components_trusting(
 /// order, keeping only the ones whose `knewstuff3` directory is trusted and
 /// searchable and whose file is trusted too. A path that fails the check is
 /// named in a warning by `trusted` the first time it is refused; a directory
-/// this run cannot search is skipped before its files are probed, so nothing
-/// in it draws a per-file warning.
+/// this run cannot search is skipped before its files are probed, so it draws
+/// [`warn_left_out`]'s one line and nothing in it a per-file warning.
 fn trusted_registries(
     roots: &[PathBuf],
     registry_file: &str,
@@ -610,11 +610,67 @@ fn trusted_registries(
         .iter()
         .filter_map(|root| {
             let dir = root.join("knewstuff3");
+            if !trusted(&dir) {
+                return None;
+            }
+            if let Some(error) = unsearchable(&dir) {
+                warn_left_out(&dir, &error.to_string(), MetBy::Discovery);
+                return None;
+            }
             let registry = dir.join(registry_file);
-            (trusted(&dir) && unsearchable(&dir).is_none() && trusted(&registry))
-                .then_some(registry)
+            trusted(&registry).then_some(registry)
         })
         .collect()
+}
+
+/// Which reader met a `--system` `knewstuff3` directory the run cannot read,
+/// ordered by how much its line says: a record scan's line holds discovery's.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum MetBy {
+    /// Discovery: the components only that directory's registries list are
+    /// left out.
+    Discovery,
+    /// The install-record scan: the records beside those components may go
+    /// unseen too.
+    RecordScan,
+}
+
+/// The `--system` `knewstuff3` directories this process has named as left out,
+/// each with the reader whose line named it.
+static LEFT_OUT: LazyLock<Mutex<HashMap<PathBuf, MetBy>>> = LazyLock::new(Mutex::default);
+
+/// Warns that the registries in the `--system` `knewstuff3` directory `dir`
+/// cannot be read for the reason `why`, once per process for the directory:
+/// every component type and several library calls of one run ask about it. A
+/// record scan runs before its call's discovery, so its longer line is the one
+/// such a run prints; one that follows a call without a scan still warns,
+/// because nothing has said yet that old backups stay.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the registry directory is quoted as data: Display prints a newline in it raw"
+)]
+pub(crate) fn warn_left_out(dir: &Path, why: &str, met_by: MetBy) {
+    {
+        let mut left_out = LEFT_OUT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = utils::normalize_path(dir);
+        if left_out.get(&dir).is_some_and(|named| *named >= met_by) {
+            return;
+        }
+        left_out.insert(dir, met_by);
+    }
+    let (target, records) = match met_by {
+        MetBy::Discovery => ("registry", ""),
+        MetBy::RecordScan => (
+            "record",
+            ", and install records beside them may be skipped, so this run deletes no old backup",
+        ),
+    };
+    log::warn!(
+        target: target,
+        "cannot read the KNewStuff registries in {dir:?} ({why}); components only they list are left out of this run{records}"
+    );
 }
 
 /// Reads a registry file's entries, naming the file when its XML does not parse.
@@ -3019,6 +3075,70 @@ mod tests {
         assert!(
             no_files.is_empty() && no_unread.is_empty(),
             "a directory with no registry to hide drew a line: {no_files:?} {no_unread:?}"
+        );
+    }
+
+    /// A run with no record scan has discovery alone to say why the components
+    /// only an unsearchable trusted `knewstuff3` lists are missing: one line
+    /// for the directory, whichever of its readers asks, for however many
+    /// types and under whatever spelling of its root, and none for a registry
+    /// file in it.
+    #[test]
+    fn a_system_directory_discovery_cannot_search_is_one_line() {
+        // Stands in for the real trust check, which names each registry file
+        // it cannot look at.
+        fn trusted(path: &Path) -> bool {
+            let registry = path.extension() == Some(std::ffi::OsStr::new("knsregistry"));
+            if registry {
+                log::warn!(target: "paths", "ignoring {path:?}");
+            }
+            !registry
+        }
+
+        if privilege::is_root() {
+            eprintln!("skipped: root searches a mode-0644 directory");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("forged\nWARN g-left-out");
+        let knewstuff = root.join("knewstuff3");
+        fs::create_dir_all(&knewstuff).unwrap();
+        fs::set_permissions(&knewstuff, fs::Permissions::from_mode(0o644)).unwrap();
+        let roots = [root.clone(), root.join("../forged\nWARN g-left-out")];
+        let user_knewstuff = dir.path().join("user");
+
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            for &component_type in ComponentType::all() {
+                let map = load_registry_map_trusting(
+                    component_type,
+                    true,
+                    &user_knewstuff,
+                    &roots,
+                    trusted,
+                )
+                .unwrap();
+                assert!(map.is_empty(), "{map:?}");
+                let components =
+                    scan_system_components_trusting(component_type, &roots, trusted).unwrap();
+                assert!(components.is_empty(), "{components:?}");
+                let component =
+                    InstalledComponent::new("S", "S", component_type, root.join("themes/S"))
+                        .with_system(true);
+                let target = registry_target_trusting(&component, &roots, &user_knewstuff, trusted);
+                assert_eq!(target, None);
+            }
+            let cache = build_id_cache_trusting(true, &user_knewstuff, &roots, trusted);
+            assert!(cache.is_empty(), "{cache:?}");
+        });
+        fs::set_permissions(&knewstuff, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let expected = format!(
+            "registry: cannot read the KNewStuff registries in \"{}/forged\\nWARN g-left-out/knewstuff3\" (Permission denied (os error 13)); components only they list are left out of this run",
+            dir.path().display()
+        );
+        assert_eq!(
+            crate::testutil::logs::naming(&lines, "WARN g-left-out"),
+            [&expected]
         );
     }
 

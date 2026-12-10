@@ -40,7 +40,7 @@ use super::{
 use crate::{
     FailureKind,
     paths::{Absent, absence},
-    registry::{UnreadRegistry, normalize_path},
+    registry::{MetBy, UnreadRegistry, normalize_path, warn_left_out},
     types::{ComponentType, Diagnostic, INTERRUPTED_INSTALL_REASON, InstalledComponent},
 };
 
@@ -109,6 +109,10 @@ pub(crate) struct RecordSites {
 impl RecordSites {
     /// The sites a run in this mode reads and writes, from the environment
     /// and the registries; it reads the disk only.
+    ///
+    /// A `--system` scan names each registry directory it could not read here,
+    /// not at the first walk: discovery skips the same directory, and a check
+    /// runs discovery between the two.
     pub(crate) fn scan(system: bool) -> Self {
         Self::scan_from(system, crate::registry::registered_paths(system))
     }
@@ -116,6 +120,16 @@ impl RecordSites {
     /// [`Self::scan`] over the registry paths and unread sources a caller
     /// scanned, so a test builds them from the values it sets.
     fn scan_from(system: bool, registered: crate::registry::Registered) -> Self {
+        if system {
+            for unread in &registered.unread {
+                if let UnreadRegistry::Directory { dir, why } = unread {
+                    // The line promises what retention does, even when the run
+                    // ends before its first walk.
+                    PARTIAL_WALK_SEEN.store(true, Ordering::Relaxed);
+                    warn_left_out(dir, why, MetBy::RecordScan);
+                }
+            }
+        }
         let base = if system {
             system_backup_base_dir()
         } else {
@@ -173,6 +187,8 @@ impl RecordSites {
         for unread in &self.unread_registries {
             found.partial = true;
             match unread {
+                // The scan named it before this walk.
+                UnreadRegistry::Directory { .. } if self.system => {}
                 UnreadRegistry::Directory { dir, why } => warn_once(
                     "record",
                     dir,
@@ -347,15 +363,15 @@ impl Found {
     }
 }
 
-/// Whether a walk in this process has met a site or registry it could not read
-/// whole. Its warning says the run deletes no old backup, and a later walk in
-/// the same process (a host's `check`, then its `install`) may find the site
-/// readable, so retention keeps every backup once this is set.
+/// Whether a scan or walk in this process has met a site or registry it could
+/// not read whole. Its warning says the run deletes no old backup, and a later
+/// walk in the same process (a host's `check`, then its `install`) may find the
+/// site readable, so retention keeps every backup once this is set.
 ///
 /// A relaxed order is enough: the flag only ever goes false to true, and a
-/// retention read follows every walk it must see, on the caller's thread or
-/// after the host's own hand-off between threads (no walk runs on an install
-/// worker), so a stronger order would publish nothing more.
+/// retention read follows every scan and walk it must see, on the caller's
+/// thread or after the host's own hand-off between threads (neither runs on an
+/// install worker), so a stronger order would publish nothing more.
 static PARTIAL_WALK_SEEN: AtomicBool = AtomicBool::new(false);
 
 /// One record a site holds.
@@ -822,8 +838,8 @@ impl Spared {
 }
 
 /// What retention keeps for the records the sites hold now, and for every
-/// backup when any walk in this process met a site or registry it could not
-/// read whole.
+/// backup when any scan or walk in this process met a site or registry it could
+/// not read whole.
 pub(crate) fn spared_backups(sites: &RecordSites) -> Spared {
     let found = sites.records();
     let mut spared = Spared {
@@ -1217,23 +1233,27 @@ mod tests {
         );
     }
 
-    /// A registry source the run could not look at draws one line naming the
-    /// directory and why the trust check could not decide it.
+    /// A `--system` registry source the run could not look at draws one line
+    /// naming the directory and why the trust check could not decide it.
     #[test]
     fn an_undecided_directory_is_one_record_line() {
-        let sites = RecordSites {
-            unread_registries: vec![UnreadRegistry::Directory {
+        let registered = crate::registry::Registered {
+            paths: Vec::new(),
+            unread: vec![UnreadRegistry::Directory {
                 dir: PathBuf::from("/r/secret/share/knewstuff3"),
                 why: "cannot check \"/r/secret/share\": Permission denied (os error 13)"
                     .to_string(),
             }],
-            ..sites(Path::new("/r"), false)
         };
         let lines = crate::testutil::logs::captured_logs_while(|| {
-            assert!(sites.records().partial);
+            assert!(RecordSites::scan_from(true, registered).records().partial);
         });
-        let expected = "record: cannot read the KNewStuff registries in \"/r/secret/share/knewstuff3\" (cannot check \"/r/secret/share\": Permission denied (os error 13)); install records beside the components they list may be skipped, so this run deletes no old backup";
-        assert!(lines.iter().any(|line| line == expected), "{lines:?}");
+        assert_eq!(
+            naming(&lines, "/r/secret/share/knewstuff3"),
+            [
+                "record: cannot read the KNewStuff registries in \"/r/secret/share/knewstuff3\" (cannot check \"/r/secret/share\": Permission denied (os error 13)); components only they list are left out of this run, and install records beside them may be skipped, so this run deletes no old backup"
+            ]
+        );
     }
 
     /// A registry entry naming a metadata-named install straight in a run root
@@ -1288,9 +1308,155 @@ mod tests {
         );
     }
 
+    /// The registries a `--system` scan reads under `root`, whose trust check
+    /// passes everything.
+    fn system_scan(root: &Path) -> RecordSites {
+        RecordSites::scan_from(
+            true,
+            crate::registry::system_registered(
+                &[root.to_path_buf()],
+                &["comic.knsregistry"],
+                |_| crate::paths::Trust::Trusted,
+            ),
+        )
+    }
+
+    /// Runs discovery's own lookup of a system component's registry under
+    /// `root`, which finds none.
+    fn discover(root: &Path) {
+        let component = InstalledComponent::new(
+            "S",
+            "S",
+            ComponentType::ComicPlugin,
+            root.join("plasma/comics/S"),
+        )
+        .with_system(true);
+        let target = crate::registry::registry_target_trusting(
+            &component,
+            &[root.to_path_buf()],
+            root,
+            |_| true,
+        );
+        assert_eq!(target, None);
+    }
+
+    /// A run that scans for records says all of it in one line: the scan
+    /// names the directory before discovery meets it, and neither discovery
+    /// nor a later scan in the process names it again.
+    #[test]
+    fn a_scanning_run_names_a_system_directory_it_cannot_search_once() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if privilege::is_root() {
+            eprintln!("skipped: root searches a mode-0644 directory");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knewstuff = root.join("knewstuff3");
+        std::fs::create_dir_all(&knewstuff).unwrap();
+        std::fs::set_permissions(&knewstuff, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            let sites = system_scan(root);
+            discover(root);
+            assert!(sites.records().partial);
+            discover(root);
+            assert!(system_scan(root).records().partial);
+        });
+        std::fs::set_permissions(&knewstuff, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let expected = format!(
+            "record: cannot read the KNewStuff registries in {knewstuff:?} (Permission denied (os error 13)); components only they list are left out of this run, and install records beside them may be skipped, so this run deletes no old backup"
+        );
+        assert_eq!(naming(&lines, root.to_str().unwrap()), [&expected]);
+    }
+
+    /// A run can end between its scan and its first walk (a registry discovery
+    /// cannot read), and the line has then already said that old backups stay:
+    /// a later call's retention, whose own sites all read, keeps them. The
+    /// verdict is per process, so the body runs in a process of its own.
+    #[test]
+    fn a_scan_that_names_a_directory_spares_backups_before_any_walk() {
+        const DONE: &str = "PLASMOID_UPDATER_SCAN_SPARES_DONE";
+        if let Some(done) = std::env::var_os(DONE) {
+            let readable = sites(Path::new("/r/none"), true);
+            let old = Path::new("/r/none/base/2020-01-01T00-00-00");
+            assert!(!spared_backups(&readable).spares(old, "color-schemes"));
+            drop(RecordSites::scan_from(
+                true,
+                crate::registry::Registered {
+                    paths: Vec::new(),
+                    unread: vec![UnreadRegistry::Directory {
+                        dir: PathBuf::from("/r/none/knewstuff3"),
+                        why: "Permission denied (os error 13)".to_string(),
+                    }],
+                },
+            ));
+            assert!(
+                spared_backups(&readable).spares(old, "color-schemes"),
+                "the line said no old backup is deleted before retention knew"
+            );
+            fs::write(done, b"ok").unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let done = dir.path().join("done");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "installer::record::tests::a_scan_that_names_a_directory_spares_backups_before_any_walk",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("HOME", dir.path())
+            .env(DONE, &done)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && done.exists(),
+            "child failed ({}; body completed: {})\n--- stdout\n{}\n--- stderr\n{}",
+            output.status,
+            done.exists(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    /// A listing that names the directory before any scan has not said that
+    /// old backups stay, so the scan that follows in the process still does.
+    #[test]
+    fn a_scan_after_a_listing_still_says_that_old_backups_stay() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if privilege::is_root() {
+            eprintln!("skipped: root searches a mode-0644 directory");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knewstuff = root.join("knewstuff3");
+        std::fs::create_dir_all(&knewstuff).unwrap();
+        std::fs::set_permissions(&knewstuff, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            discover(root);
+            drop(system_scan(root).records());
+        });
+        std::fs::set_permissions(&knewstuff, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let listed = format!(
+            "registry: cannot read the KNewStuff registries in {knewstuff:?} (Permission denied (os error 13)); components only they list are left out of this run"
+        );
+        let scanned = format!(
+            "record: cannot read the KNewStuff registries in {knewstuff:?} (Permission denied (os error 13)); components only they list are left out of this run, and install records beside them may be skipped, so this run deletes no old backup"
+        );
+        assert_eq!(naming(&lines, root.to_str().unwrap()), [&listed, &scanned]);
+    }
+
     /// A trusted system `knewstuff3` the run cannot search hides every
-    /// registry in it: the record scan names the directory once, as the user
-    /// side does, and asks the trust check about no registry file under it.
+    /// registry in it: the record scan names the directory once and asks the
+    /// trust check about no registry file under it.
     #[test]
     fn a_system_unsearchable_directory_is_one_record_line() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1325,19 +1491,15 @@ mod tests {
         );
         std::fs::set_permissions(&knewstuff, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let sites = RecordSites {
-            unread_registries: registered.unread,
-            ..sites(root, true)
-        };
         let lines = crate::testutil::logs::captured_logs_while(|| {
             assert!(
-                sites.records().partial,
+                RecordSites::scan_from(true, registered).records().partial,
                 "an unsearchable directory left the walk complete"
             );
         });
         let named = naming(&lines, root.to_str().unwrap());
         let expected = format!(
-            "record: cannot read the KNewStuff registries in {knewstuff:?} (Permission denied (os error 13)); install records beside the components they list may be skipped, so this run deletes no old backup"
+            "record: cannot read the KNewStuff registries in {knewstuff:?} (Permission denied (os error 13)); components only they list are left out of this run, and install records beside them may be skipped, so this run deletes no old backup"
         );
         assert_eq!(
             named,

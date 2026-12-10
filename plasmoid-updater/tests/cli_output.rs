@@ -1556,11 +1556,13 @@ fn a_user_run_draws_no_warning_from_an_untrusted_xdg_data_dir() {
 /// of it is trusted, or `None` on a host that cannot show that state.
 const UNDECIDABLE: &str = "/proc/1/fd/0";
 
-/// A `--system check` with [`UNDECIDABLE`] as the only system data directory,
-/// or `None` when this host lets the run stat it: a trusted ancestor is root's
-/// alone, so the path below it is the non-root run's only undecided one, and
-/// the kernel keeps process 1's fd directory for root.
-fn undecidable_system_dir_run() -> Option<Run> {
+/// A `--system` run of `args` with [`UNDECIDABLE`] as the only system data
+/// directory, or `None` when this host lets the run stat it: a trusted ancestor
+/// is root's alone, so the path below it is the non-root run's only undecided
+/// one, and the kernel keeps process 1's fd directory for root. `PATH` holds a
+/// `sudo` that does nothing and no other tool, so a host with a killed run's
+/// leftovers neither stops the run at its password check nor has them touched.
+fn undecidable_system_dir_run(args: &[&str]) -> Option<Run> {
     use std::os::unix::fs::MetadataExt as _;
 
     if nix::unistd::Uid::effective().is_root() {
@@ -1593,8 +1595,12 @@ fn undecidable_system_dir_run() -> Option<Run> {
     }
     let sandbox = Sandbox::new();
     let store = FakeStore::start(Listing::default());
-    let mut probe = command(&sandbox, &store, &["--system", "check"]);
-    probe.env("XDG_DATA_DIRS", UNDECIDABLE);
+    sandbox.fake_tool("sudo", "exit 0\n");
+    let mut probe = command(&sandbox, &store, &["--system"]);
+    probe
+        .args(args)
+        .env("XDG_DATA_DIRS", UNDECIDABLE)
+        .env("PATH", sandbox.bin_dir());
     Some(output(probe))
 }
 
@@ -1602,7 +1608,7 @@ fn undecidable_system_dir_run() -> Option<Run> {
 /// what could not be checked, not with the path twice.
 #[test]
 fn an_undecidable_system_dir_is_named_with_what_could_not_be_checked() {
-    let Some(run) = undecidable_system_dir_run() else {
+    let Some(run) = undecidable_system_dir_run(&["check"]) else {
         return;
     };
     let expected = format!(
@@ -1617,20 +1623,48 @@ fn an_undecidable_system_dir_is_named_with_what_could_not_be_checked() {
 }
 
 /// The record scan names the registries under an undecidable `--system` root
-/// as one unread source, the directory the unknown registries sit in.
+/// as one unread source, the directory the unknown registries sit in, however
+/// many scans and listings the command's library calls add up to.
 #[test]
 fn an_undecidable_system_dir_is_one_unread_registry_source() {
-    let Some(run) = undecidable_system_dir_run() else {
-        return;
-    };
     let knewstuff = format!("{UNDECIDABLE}/knewstuff3");
     let expected = format!(
-        "warn: cannot read the KNewStuff registries in {knewstuff:?} (cannot check {UNDECIDABLE:?}: Permission denied (os error 13)); install records beside the components they list may be skipped, so this run deletes no old backup"
+        "warn: cannot read the KNewStuff registries in {knewstuff:?} (cannot check {UNDECIDABLE:?}: Permission denied (os error 13)); components only they list are left out of this run, and install records beside them may be skipped, so this run deletes no old backup"
     );
-    let scanning: Vec<&str> = run
+    let commands: [&[&str]; 5] = [
+        &["check"],
+        &["update", "-y"],
+        &["update", "no-such-component"],
+        &["update", "--dry-run"],
+        &["update", "--dry-run", "no-such-component"],
+    ];
+    for args in commands {
+        let Some(run) = undecidable_system_dir_run(args) else {
+            return;
+        };
+        let scanning: Vec<&str> = run
+            .stderr
+            .lines()
+            .filter(|line| line.contains("KNewStuff registr"))
+            .collect();
+        assert_eq!(scanning, [expected.as_str()], "{args:?}: {run}");
+    }
+}
+
+/// `list-installed` scans for no install record, so an undecidable `--system`
+/// root draws the trust check's line and nothing more.
+#[test]
+fn an_undecidable_system_dir_is_one_trust_line_in_a_listing() {
+    let Some(run) = undecidable_system_dir_run(&["list-installed"]) else {
+        return;
+    };
+    let expected = format!(
+        "warn: ignoring {UNDECIDABLE:?}: cannot check {UNDECIDABLE:?} (Permission denied (os error 13))"
+    );
+    let named: Vec<&str> = run
         .stderr
         .lines()
-        .filter(|line| line.contains("KNewStuff registr"))
+        .filter(|line| line.contains(UNDECIDABLE))
         .collect();
-    assert_eq!(scanning, [expected.as_str()], "{run}");
+    assert_eq!(named, [expected.as_str()], "{run}");
 }
