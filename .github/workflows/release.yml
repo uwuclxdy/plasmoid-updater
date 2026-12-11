@@ -59,7 +59,9 @@ jobs:
           # no step here talks to the repo, so the checkout keeps no token
           persist-credentials: false
       # cargo metadata below reads the workspace manifest
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
       - name: Refuse a tag the workspace version does not match
         # The crates job publishes the manifest's version, so a tag naming any
         # other version would release binaries and crates that disagree.
@@ -94,8 +96,9 @@ jobs:
         with:
           # the build compiles every dependency and needs no git credential
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build
@@ -131,7 +134,9 @@ jobs:
           # the package build runs every dependency's build script and needs
           # no git credential
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
       # The verify build runs inside `cargo package`, so it runs here, in a
       # job that holds no registry token and cannot ask for an OIDC one.
       - name: Build both crates from their packages
@@ -221,7 +226,9 @@ jobs:
         with:
           # cargo publish packages the tree and needs no git credential
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
       # The trusted publisher registered on crates.io for this repo and
       # release.yml is what lets the job's OIDC token buy a registry token.
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6

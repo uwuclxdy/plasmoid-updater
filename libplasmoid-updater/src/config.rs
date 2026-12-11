@@ -499,6 +499,86 @@ mod tests {
         );
     }
 
+    /// The `#` comment lines above the table's first entry, their marks and
+    /// outer blanks cut: the notice the embedded text carries.
+    fn notice_text(content: &str) -> String {
+        content
+            .lines()
+            .take_while(|line| line.is_empty() || line.trim_start().starts_with('#'))
+            .filter(|line| line.trim_start().starts_with('#'))
+            .map(|line| line.trim_start().trim_start_matches('#').trim())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Apdatifier's permission and warranty text, its markdown marks dropped
+    /// and its words whole.
+    const MIT_PERMISSION_AND_WARRANTY: &str = concat!(
+        "Permission is hereby granted, free of charge, to any person obtaining a copy\n",
+        "of this software and associated documentation files (the \"Software\"), to deal\n",
+        "in the Software without restriction, including without limitation the rights\n",
+        "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n",
+        "copies of the Software, and to permit persons to whom the Software is\n",
+        "furnished to do so, subject to the following conditions:\n",
+        "\n",
+        "The above copyright notice and this permission notice shall be included in all\n",
+        "copies or substantial portions of the Software.\n",
+        "\n",
+        "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n",
+        "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n",
+        "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\n",
+        "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\n",
+        "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\n",
+        "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\n",
+        "SOFTWARE.",
+    );
+
+    #[test]
+    fn the_shipped_widgets_table_carries_its_notice_and_keeps_its_entries() {
+        assert_eq!(notice_text("# a notice\n1 name\n"), "a notice");
+        assert_eq!(
+            notice_text("# a notice\n\n1 name\n"),
+            "a notice",
+            "the blank line between the notice and the table is no notice line"
+        );
+        assert_eq!(
+            notice_text("1 name\n"),
+            "",
+            "an entry line is no notice line"
+        );
+        assert_eq!(
+            notice_text("1 name\n# a notice\n"),
+            "",
+            "a comment below an entry is no notice"
+        );
+        let notice = notice_text(DEFAULT_WIDGETS_ID);
+        assert!(
+            notice.contains("Copyright (c) 2023 exequtic"),
+            "the notice carries Apdatifier's copyright line:\n{notice}"
+        );
+        assert!(
+            notice.contains(MIT_PERMISSION_AND_WARRANTY),
+            "the notice carries the whole permission and warranty text, word for word:\n{notice}"
+        );
+        assert!(
+            notice.lines().any(|line| line.contains("Apdatifier")
+                && line.contains("https://github.com/exequtic/apdatifier")),
+            "the notice names Apdatifier and its repository as the source:\n{notice}"
+        );
+        let table = Config::parse_widgets_id(DEFAULT_WIDGETS_ID);
+        assert_eq!(table.len(), 191, "the notice lines carry no entry away");
+        let mut entries: Vec<String> = table
+            .iter()
+            .map(|(name, id)| format!("{name} {id}"))
+            .collect();
+        entries.sort();
+        assert_eq!(
+            format!("{:x}", md5::compute(entries.join("\n"))),
+            "bf3c7a630086888dd7e23137b5fa1e12",
+            "the notice leaves every entry of the parsed table as it shipped"
+        );
+    }
+
     #[test]
     fn test_config_with_custom_widgets_id_table() {
         let mut custom_table = HashMap::new();

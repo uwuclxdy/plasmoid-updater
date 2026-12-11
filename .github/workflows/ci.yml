@@ -49,14 +49,16 @@ jobs:
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
+          toolchain: stable
           components: rustfmt
       - name: fmt --check
         run: cargo fmt --all -- --check
 
-  # clippy → instrumented test → release build as sequential steps in ONE job:
+  # clippy → feature shapes → docs → instrumented test → doctests → release
+  # build as sequential steps in ONE job:
   # clippy builds deps + lints, the instrumented run compiles into
   # target/llvm-cov-target (cargo-llvm-cov's own target dir, inside the target/
   # rust-cache saves, so its instrumented deps restore with the rest; measured
@@ -71,9 +73,10 @@ jobs:
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
+          toolchain: stable
           components: clippy
       # mold is the fast linker on linux; self-gates so a matrix mac/windows leg
       # falls back to the platform default. Runs before rust-cache so RUSTFLAGS is
@@ -89,11 +92,37 @@ jobs:
       - name: test dependencies (bsdtar, strace)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libarchive-tools strace
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@nextest
-      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-llvm-cov
       - name: clippy (-D warnings)
         run: cargo clippy --workspace --all-targets --all-features --release --locked -- -D warnings
+      # A consumer picks a feature set of its own: the library must lint in
+      # each shape without the others. --no-default-features keeps each
+      # --features value from adding to the default set of both. --all-targets
+      # also turns on the dev-dependencies' features, which a consumer never
+      # gets, so each shape is checked once more as the library alone.
+      - name: library feature shapes (-D warnings)
+        run: |
+          cargo clippy -p libplasmoid-updater --all-targets --no-default-features --release --locked -- -D warnings
+          cargo clippy -p libplasmoid-updater --all-targets --no-default-features --features cli --release --locked -- -D warnings
+          cargo clippy -p libplasmoid-updater --all-targets --no-default-features --features inhibit --release --locked -- -D warnings
+          cargo check -p libplasmoid-updater --lib --no-default-features --release --locked
+          cargo check -p libplasmoid-updater --lib --no-default-features --features cli --release --locked
+          cargo check -p libplasmoid-updater --lib --no-default-features --features inhibit --release --locked
+      # docs.rs builds the published crate's documentation; a broken
+      # intra-doc link or an undocumented public item must red here, not after
+      # a release. The crate root raises missing_docs, so -D warnings denies
+      # it along with every rustdoc lint that warns by default. --release
+      # reuses the dependencies clippy built.
+      - name: docs (-D warnings)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --all-features --release --locked
       # Instrumented suite run: cargo-llvm-cov drives nextest and writes the lcov
       # report the coverage job below stores. `--no-fail-fast` so a red run
       # reports every failure instead of a prefix: nextest cancels at the first
@@ -119,14 +148,14 @@ jobs:
       - name: build release binary
         run: cargo build --workspace --release --locked
       - name: upload binary
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: plasmoid-updater
           if-no-files-found: error
           retention-days: 1
           path: target/release/plasmoid-updater
       - name: upload coverage report
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: lcov
           if-no-files-found: error
@@ -141,7 +170,7 @@ jobs:
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # The extraction needs some cargo on PATH before the pinned toolchain is
       # installed; the runner image ships one.
       - name: read rust-version from the manifest
@@ -149,10 +178,10 @@ jobs:
         run: |
           version=$(cargo metadata --no-deps --format-version 1 | jq -e -r '([.packages[].rust_version] | unique) as $v | if ($v | length) == 1 and $v[0] != null and $v[0] != "" then $v[0] else error("expected every member to declare the same rust_version, got: \($v)") end')
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # `+<version>` so the check cannot fall back to the image's default
       # toolchain if the action's `rustup default` fails.
       - name: check on the declared toolchain
@@ -162,8 +191,8 @@ jobs:
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           command: check advisories licenses bans sources
 
@@ -171,8 +200,10 @@ jobs:
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: taiki-e/install-action@cargo-audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-audit
       - name: cargo audit
         run: cargo audit
 

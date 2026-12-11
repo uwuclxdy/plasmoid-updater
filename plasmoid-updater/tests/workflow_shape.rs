@@ -5,6 +5,7 @@
 
 mod workflow_text;
 
+use std::collections::HashMap;
 use std::fs;
 
 use workflow_text::{CRATES_STEP, UPLOAD_STEP, entry, job_lines, repo_root, step_script, workflow};
@@ -257,6 +258,73 @@ fn write_grant_lines(yaml: &str) -> usize {
         .count()
 }
 
+/// The `uses:` value a workflow line opens, a trailing comment cut, and the
+/// line that carries it: a step's own `- uses: …` line with any blanks after
+/// its dash, or a named step's `uses:` key. A bare `uses:` takes its value
+/// from the next line.
+fn uses_ref<'a>(line: &'a str, next: Option<&'a str>) -> Option<(&'a str, &'a str)> {
+    let rest = line.trim_start();
+    let value = entry(rest).unwrap_or(rest).strip_prefix("uses:")?;
+    let value = value.split(" #").next().unwrap_or(value).trim();
+    if !value.is_empty() {
+        return Some((value, line));
+    }
+    Some(match next {
+        Some(next) => (next.split(" #").next().unwrap_or(next).trim(), next),
+        None => (value, line),
+    })
+}
+
+/// Whether a line spells a `uses` key `uses_ref` does not read: quoted,
+/// inside a flow mapping or with a blank before its colon. Comments are left
+/// out.
+fn hides_uses_key(line: &str) -> bool {
+    uses_ref(line, None).is_none()
+        && !line.trim_start().starts_with('#')
+        && line
+            .chars()
+            .filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\''))
+            .collect::<String>()
+            .contains("uses:")
+}
+
+/// Whether a `uses:` value pins its action to a full commit: exactly 40
+/// hexadecimal digits after the `@`. A tag, a branch, a short commit and a
+/// quoted spelling are no pin.
+fn pinned_to_commit(value: &str) -> bool {
+    value
+        .rsplit_once('@')
+        .is_some_and(|(_, rev)| rev.len() == 40 && rev.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// The lines of the step named `step`: from its `- name:` line to the next
+/// sequence entry.
+fn step_lines<'a>(yaml: &'a str, step: &str) -> Vec<&'a str> {
+    let marker = format!("- name: {step}");
+    let mut lines = yaml.lines().skip_while(|line| line.trim() != marker);
+    lines
+        .next()
+        .unwrap_or_else(|| panic!("no step named {step:?}"));
+    lines
+        .take_while(|line| entry(line.trim_start()).is_none())
+        .collect()
+}
+
+/// The tools the job's `taiki-e/install-action` steps name as their `tool:`
+/// input, in the order the steps run.
+fn installed_tools<'a>(job: &[&'a str]) -> Vec<&'a str> {
+    let mut tools = Vec::new();
+    let mut in_step = false;
+    for line in job {
+        if let Some(opening) = entry(line.trim_start()) {
+            in_step = opening.starts_with("uses: taiki-e/install-action@");
+        } else if in_step && let Some(tool) = line.trim().strip_prefix("tool: ") {
+            tools.push(tool);
+        }
+    }
+    tools
+}
+
 /// The lines of a job that run `cargo`, comments left out.
 fn cargo_lines<'a>(job: &[&'a str]) -> Vec<&'a str> {
     job.iter()
@@ -478,6 +546,291 @@ fn the_ci_workflow_runs_the_gate_jobs() {
         job_names(&ci),
         ["fmt", "check", "msrv", "deny", "audit", "coverage"],
         "ci.yml runs exactly these gate jobs: a removed one drops its check, and a new one is read for what it runs before it is listed here"
+    );
+}
+
+/// The jobs the release ruleset requires green before it accepts a tag;
+/// `coverage` carries its check name on its `name:` line.
+const RULESET_JOBS: [&str; 6] = ["fmt", "check", "msrv", "deny", "audit", "coverage"];
+
+const DOCS_STEP: &str = "docs (-D warnings)";
+const SHAPES_STEP: &str = "library feature shapes (-D warnings)";
+
+/// Every action of every workflow names a full commit and the ref it came
+/// from, and one commit serves an action wherever the workflows use it, so no
+/// action can change under a released commit without a diff here.
+#[test]
+fn every_workflow_pins_each_action_to_a_commit_with_the_ref_it_came_from() {
+    for refused in [
+        "      - uses: actions/checkout@v7\n",
+        "      - uses: actions/checkout@main\n",
+        "      - uses: actions/checkout@3d3c42e5aac5\n",
+        "      - uses: \"actions/checkout@v7\"\n",
+        "      - uses: actions/checkout@\n",
+        "      - uses: ./local/action\n",
+        "        uses: actions/download-artifact@v8\n",
+        "      -  uses: actions/checkout@v7\n",
+        "      - uses:\n",
+    ] {
+        let (value, _) =
+            uses_ref(refused, None).unwrap_or_else(|| panic!("no uses value: {refused:?}"));
+        assert!(
+            !pinned_to_commit(value),
+            "a tag, a branch, a short commit and a quoted ref are no pin: {refused:?}"
+        );
+    }
+    let accepted = "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\n";
+    assert_eq!(
+        uses_ref(accepted, None).map(|(value, _)| value),
+        Some("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"),
+        "a commit pin's value is read with its comment cut"
+    );
+    assert_eq!(
+        uses_ref("      - uses:\n", Some("          actions/checkout@v7\n"))
+            .map(|(value, _)| value),
+        Some("actions/checkout@v7"),
+        "a value on the next line is read"
+    );
+    for hidden in [
+        "      - {uses: actions/checkout@v7}\n",
+        "      - \"uses\": actions/checkout@v7\n",
+        "      - 'uses': actions/checkout@v7\n",
+        "      - uses : actions/checkout@v7\n",
+    ] {
+        assert!(
+            hides_uses_key(hidden),
+            "a `uses` key this reader cannot parse must fail, not pass: {hidden:?}"
+        );
+    }
+    assert!(
+        !hides_uses_key("      # uses: actions/checkout@v7\n"),
+        "a comment naming the key is not a step"
+    );
+    let dir = repo_root().join(".github/workflows");
+    let mut names = Vec::new();
+    let mut pins: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for path in fs::read_dir(&dir)
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .filter(|path| path.is_file())
+    {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        for (at, line) in lines.iter().enumerate() {
+            let Some((value, carrier)) = uses_ref(line, lines.get(at + 1).copied()) else {
+                assert!(
+                    !hides_uses_key(line),
+                    "{name} spells a `uses` key this reader cannot parse: {line:?}"
+                );
+                continue;
+            };
+            assert!(
+                pinned_to_commit(value),
+                "{name} names an action by no full commit: {line:?}"
+            );
+            assert!(
+                carrier
+                    .split_once(" # ")
+                    .is_some_and(|(_, origin)| !origin.trim().is_empty()),
+                "{name} names no tag or branch for its pin: {line:?}"
+            );
+            let (action, rev) = value.rsplit_once('@').unwrap();
+            pins.entry(action.to_string())
+                .or_default()
+                .push((name.clone(), rev.to_string()));
+        }
+        names.push(name);
+    }
+    for (action, found) in &pins {
+        let first = &found[0].1;
+        for (file, rev) in found {
+            assert_eq!(
+                rev, first,
+                "{action} is pinned to one commit across the workflows, and {file} disagrees"
+            );
+        }
+    }
+    for pinned in ["ci.yml", "release.yml"] {
+        assert!(
+            names.iter().any(|name| name == pinned),
+            "the workflows directory holds {pinned}: {names:?}"
+        );
+    }
+}
+
+/// The inputs that hold each CI action's behaviour: the toolchain and
+/// components dtolnay/rust-toolchain installs, what cargo-deny checks, and the
+/// tool each install step names on the one shared release pin.
+#[test]
+fn the_ci_actions_keep_the_options_that_hold_their_behaviour() {
+    let ci = workflow("ci.yml");
+    for (job, components) in [("fmt", "rustfmt"), ("check", "clippy")] {
+        let lines = job_lines(&ci, job);
+        let toolchain = lines
+            .iter()
+            .position(|line| {
+                line.trim_start()
+                    .starts_with("- uses: dtolnay/rust-toolchain@")
+            })
+            .unwrap_or_else(|| panic!("the {job} job installs a toolchain"));
+        let expected = format!("components: {components}");
+        assert!(
+            lines[toolchain + 1..]
+                .iter()
+                .take_while(|line| entry(line.trim_start()).is_none())
+                .any(|line| line.trim() == expected.as_str()),
+            "the {job} job still installs {components}"
+        );
+        assert!(
+            lines[toolchain + 1..]
+                .iter()
+                .take_while(|line| entry(line.trim_start()).is_none())
+                .any(|line| line.trim() == "toolchain: stable"),
+            "the {job} job still names the stable toolchain its step installs"
+        );
+    }
+    assert!(
+        job_lines(&ci, "msrv")
+            .iter()
+            .any(|line| line.trim() == "toolchain: ${{ steps.msrv.outputs.version }}"),
+        "the msrv job still checks the toolchain the manifest declares"
+    );
+    assert!(
+        job_lines(&ci, "deny")
+            .iter()
+            .any(|line| line.trim() == "command: check advisories licenses bans sources"),
+        "the deny job still checks advisories, licenses, bans and sources"
+    );
+    let synthetic = [
+        "      - uses: taiki-e/install-action@0000000000000000000000000000000000000000 # v2",
+        "        with:",
+        "          tool: cargo-audit",
+        "      - run: |",
+        "          tool: not-an-input",
+    ];
+    assert_eq!(
+        installed_tools(&synthetic),
+        ["cargo-audit"],
+        "a tool input is read from an install step and from no other step"
+    );
+    let check = job_lines(&ci, "check");
+    assert_eq!(
+        installed_tools(&check),
+        ["cargo-nextest", "cargo-llvm-cov"],
+        "each install step says what it installs; a commit alone installs nothing"
+    );
+    let audit = job_lines(&ci, "audit");
+    assert_eq!(installed_tools(&audit), ["cargo-audit"]);
+    let shas: Vec<&str> = check
+        .iter()
+        .chain(audit.iter())
+        .filter_map(|line| line.trim().strip_prefix("- uses: taiki-e/install-action@"))
+        .map(|value| value.split(" #").next().unwrap_or(value).trim_end())
+        .collect();
+    assert_eq!(
+        shas.len(),
+        3,
+        "the check and audit jobs install three tools"
+    );
+    assert!(
+        shas.windows(2).all(|pair| pair[0] == pair[1]),
+        "one release pin serves every install step: {shas:?}"
+    );
+}
+
+/// The release workflow's toolchain steps name the toolchain they install: the
+/// pinned commit of the action declares its `toolchain` input required, with
+/// no default.
+#[test]
+fn the_release_toolchain_steps_name_the_toolchain_they_install() {
+    let yaml = workflow("release.yml");
+    for job in ["validate", "build", "package", CRATES_JOB] {
+        assert!(
+            job_lines(&yaml, job)
+                .iter()
+                .any(|line| line.trim() == "toolchain: stable"),
+            "the {job} job names the stable toolchain its step installs"
+        );
+    }
+}
+
+#[test]
+fn the_step_line_reader_stops_at_the_next_entry() {
+    let yaml = "jobs:\n  a:\n    steps:\n      - name: one\n        env:\n          MARK: first\n      - name: two\n        env:\n          MARK: second\n";
+    assert_eq!(
+        step_lines(yaml, "one"),
+        ["        env:", "          MARK: first"],
+        "a step's lines end where the next step begins"
+    );
+}
+
+#[test]
+fn the_docs_and_feature_shape_legs_run_in_a_job_the_ruleset_requires() {
+    let ci = workflow("ci.yml");
+    for step in [DOCS_STEP, SHAPES_STEP] {
+        let marker = format!("- name: {step}");
+        let jobs: Vec<&str> = RULESET_JOBS
+            .iter()
+            .copied()
+            .filter(|job| job_lines(&ci, job).iter().any(|line| line.trim() == marker))
+            .collect();
+        assert_eq!(
+            jobs.len(),
+            1,
+            "{step:?} runs in one job the release ruleset requires: {jobs:?}"
+        );
+    }
+    let check = step_keys(&job_lines(&ci, "check"));
+    for (step, expected) in [(DOCS_STEP, vec!["env", "run"]), (SHAPES_STEP, vec!["run"])] {
+        let name = format!("name: {step}");
+        let keys: Vec<&str> = check
+            .iter()
+            .find(|keys| keys.first() == Some(&name.as_str()))
+            .unwrap_or_else(|| panic!("the check job runs {step:?}"))[1..]
+            .iter()
+            .map(|key| key.split(':').next().unwrap())
+            .collect();
+        assert_eq!(
+            keys, expected,
+            "a key that lets {step:?} pass on a failure or skip (`continue-on-error`, `if`, `shell`) is not among them"
+        );
+    }
+}
+
+#[test]
+fn the_ci_docs_leg_builds_every_member_on_the_lockfile_with_warnings_denied() {
+    let ci = workflow("ci.yml");
+    assert!(
+        step_lines(&ci, DOCS_STEP)
+            .iter()
+            .any(|line| line.trim() == "RUSTDOCFLAGS: -D warnings"),
+        "the docs build denies every rustdoc warning"
+    );
+    assert_eq!(
+        step_script(&ci, DOCS_STEP).trim_end(),
+        "cargo doc --workspace --no-deps --all-features --release --locked",
+        "the docs build covers every member on the committed lockfile"
+    );
+}
+
+#[test]
+fn the_ci_feature_shape_leg_lints_each_consumer_shape_on_every_target() {
+    let ci = workflow("ci.yml");
+    assert_eq!(
+        step_script(&ci, SHAPES_STEP)
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect::<Vec<_>>(),
+        [
+            "cargo clippy -p libplasmoid-updater --all-targets --no-default-features --release --locked -- -D warnings",
+            "cargo clippy -p libplasmoid-updater --all-targets --no-default-features --features cli --release --locked -- -D warnings",
+            "cargo clippy -p libplasmoid-updater --all-targets --no-default-features --features inhibit --release --locked -- -D warnings",
+            "cargo check -p libplasmoid-updater --lib --no-default-features --release --locked",
+            "cargo check -p libplasmoid-updater --lib --no-default-features --features cli --release --locked",
+            "cargo check -p libplasmoid-updater --lib --no-default-features --features inhibit --release --locked",
+        ],
+        "a consumer picks no feature, `cli` or `inhibit`: each shape lints on its own, then builds without the dev-dependencies' features"
     );
 }
 

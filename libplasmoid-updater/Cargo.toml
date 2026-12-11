@@ -15,7 +15,7 @@ publish = true
 
 [features]
 default = ["cli", "inhibit"]
-cli = ["comfy-table", "bytesize", "inquire", "anstream", "nix/signal", "rustix", "unicode-width"]
+cli = ["comfy-table", "bytesize", "inquire", "anstream", "rustix", "unicode-width"]
 inhibit = ["zbus"]
 
 [dependencies]
