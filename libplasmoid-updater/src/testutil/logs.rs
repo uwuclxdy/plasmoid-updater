@@ -72,6 +72,20 @@ pub(crate) fn captured_warnings_for(target: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The level of every captured record whose message names `marker`.
+pub(crate) fn captured_levels_of(marker: &str) -> Vec<log::Level> {
+    LOG_LINES
+        .lock()
+        .map(|lines| {
+            lines
+                .iter()
+                .filter(|line| line.message.contains(marker))
+                .map(|line| line.level)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Runs `run`, returning the lines logged from the moment it started.
 ///
 /// The buffer is shared by every test in the process and never cleared, so a

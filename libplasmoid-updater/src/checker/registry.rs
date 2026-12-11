@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use crate::{
     Error,
     api::ApiClient,
+    error::unavailable_line,
     types::{Diagnostic, InstalledComponent, StoreEntry, UpdateCheckResult},
 };
 
@@ -57,7 +58,11 @@ pub(crate) fn check_components(
                 fetched.insert(*id, entry);
             }
             Err(e) => {
-                log::warn!(target: "resolver", "store entry {id} unavailable: {e}");
+                log::warn!(
+                    target: "resolver",
+                    "{}",
+                    unavailable_line(&format!("store entry {id}"), &e)
+                );
                 if matches!(&e, Error::Network(err) if err.is_connect()) {
                     connect_failures += 1;
                     last_connect_error = Some(e);
@@ -443,6 +448,39 @@ mod tests {
             "failed to fetch store entry"
         );
         assert_eq!(result.check_failures[0].content_id, Some(9));
+    }
+
+    /// The lookup's warning reads as the catalog check's does: the cause, then
+    /// the URL.
+    #[test]
+    fn a_failed_lookup_warns_why_the_entry_is_unavailable() {
+        let component = scheme("1.0");
+        let widgets = HashMap::from([(component.directory_name.clone(), 880_021)]);
+        let registry = RegistryIdCache::new();
+        let lookup = IdLookup {
+            widgets_id_table: &widgets,
+            registry_id_cache: &registry,
+        };
+
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            check(
+                std::slice::from_ref(&component),
+                &[],
+                true,
+                &lookup,
+                false,
+                &dead_client(),
+            )
+            .unwrap();
+        });
+
+        let warning = "resolver: store entry 880021 is unavailable (error sending request): \
+                       http://127.0.0.1:0/ocs/v1/content/data/880021";
+        assert_eq!(
+            lines.iter().filter(|line| line.as_str() == warning).count(),
+            1,
+            "{lines:?}"
+        );
     }
 
     /// A request the client refused to build is not evidence the store is

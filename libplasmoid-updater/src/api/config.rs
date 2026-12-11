@@ -15,6 +15,17 @@ pub(crate) const DEFAULT_INITIAL_BACKOFF_MS: u32 = 100;
 pub(crate) const DEFAULT_MAX_PAGES: u32 = 64;
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Hard cap on the bytes one store answer may carry.
+///
+/// The live store's largest catalog page measured 609,954 B and its largest
+/// single entry 82,108 B on 2026-12-10; 16 MiB leaves room for both and keeps
+/// a broken or hostile answer from exhausting memory.
+pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Hard cap on the wait one `Retry-After` value may ask for.
+///
+/// A store naming a longer pause fails that request at once instead of
+/// holding the update lock for minutes.
+pub(crate) const MAX_RETRY_AFTER_SECS: u64 = 60;
 pub(crate) const MAX_DOWNLOAD_LINKS: usize = 64;
 
 pub(crate) const USER_AGENT: &str = concat!("plasmoid-updater/", env!("CARGO_PKG_VERSION"));

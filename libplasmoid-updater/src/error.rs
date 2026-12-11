@@ -54,11 +54,14 @@ pub enum Error {
     },
 
     /// A network request to the KDE Store or a download server failed.
-    #[error("network request failed: {0}")]
+    #[error("network request failed {}", network_failure(.0))]
     Network(#[from] reqwest::Error),
 
-    /// The KDE Store asked the caller to slow down (HTTP 429) and no
-    /// `Retry-After` hint was available.
+    /// The KDE Store asked the caller to slow down (HTTP 429 or an OCS
+    /// `<statuscode>200</statuscode>` answer) and the request gave up: the
+    /// `Retry-After` hint asked for a wait of more than 60 seconds, the last
+    /// attempt was rate limited with no usable hint, or the one request sent
+    /// after a hint's wait was rate limited again.
     #[error("api rate limited, retry after backoff")]
     RateLimited,
 
@@ -145,6 +148,41 @@ pub(crate) fn escaped_line(text: &str) -> String {
     line
 }
 
+/// `error`'s text as `reqwest` words it, its URL last. A body that broke off
+/// while it was read in pieces reads the way one read whole does: `reqwest`
+/// words the two differently.
+pub(crate) fn request_error_line(error: &reqwest::Error) -> String {
+    match error.url() {
+        Some(url) if error.is_body() => {
+            format!("error decoding response body for url ({url})")
+        }
+        _ => error.to_string(),
+    }
+}
+
+/// Why a request failed, as a line about its subject ends: `(<cause>): <url>`,
+/// or the cause alone when the error names no URL.
+fn network_failure(error: &reqwest::Error) -> String {
+    let line = request_error_line(error);
+    match error.url() {
+        Some(url) => {
+            let cause = line
+                .strip_suffix(&format!(" for url ({url})"))
+                .unwrap_or(&line);
+            format!("({cause}): {url}")
+        }
+        None => format!("({line})"),
+    }
+}
+
+/// The warning that `subject` could not be fetched from the store, and why.
+pub(crate) fn unavailable_line(subject: &str, error: &Error) -> String {
+    match error {
+        Error::Network(cause) => format!("{subject} is unavailable {}", network_failure(cause)),
+        _ => format!("{subject} is unavailable: {error}"),
+    }
+}
+
 /// Renders a failed command's exit status the way an error line names it: the
 /// code it exited with, or the signal that killed it. Shared with the
 /// installers that spawn external commands, so every site reads the same.
@@ -192,7 +230,7 @@ mod tests {
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::ExitStatus;
 
-    use super::{Error, escaped_line, stderr_line};
+    use super::{Error, escaped_line, stderr_line, unavailable_line};
 
     /// The message form quotes the path; the error printed as the run's own
     /// keeps its `Display`.
@@ -256,6 +294,25 @@ mod tests {
     #[test]
     fn all_blank_stderr_renders_empty() {
         assert_eq!(stderr_line(" \n\t\n  \n"), "");
+    }
+
+    /// A request that could not be built has no URL to name, so its line ends
+    /// at the cause.
+    #[test]
+    fn a_network_error_without_a_url_ends_at_its_cause() {
+        let error = reqwest::blocking::Client::new()
+            .get("no url at all")
+            .build()
+            .expect_err("a request to no URL must not build");
+        assert!(error.url().is_none(), "the fixture must carry no URL");
+
+        let error = Error::from(error);
+
+        assert_eq!(error.to_string(), "network request failed (builder error)");
+        assert_eq!(
+            unavailable_line("catalog page 0", &error),
+            "catalog page 0 is unavailable (builder error)"
+        );
     }
 
     #[test]

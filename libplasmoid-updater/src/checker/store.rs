@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use crate::{
     Result,
     api::ApiClient,
+    error::unavailable_line,
     types::{ComponentType, InstalledComponent, StoreEntry},
 };
 
@@ -72,7 +73,11 @@ pub(crate) fn fetch_store_entries(
         match detail.result {
             Ok(entry) => entries.push(entry),
             Err(error) => {
-                log::warn!(target: "api", "store entry {id} could not be fetched: {error}");
+                log::warn!(
+                    target: "api",
+                    "{}",
+                    unavailable_line(&format!("store entry {id}"), &error)
+                );
             }
         }
     }
@@ -112,7 +117,8 @@ mod tests {
     use crate::api::ApiClient;
     use crate::config::Config;
     use crate::registry::RegistryInstall;
-    use crate::testutil::{not_found, ok, serve};
+    use crate::testutil::logs::captured_logs_while;
+    use crate::testutil::{not_found, ok, redirect, serve};
 
     fn component(
         name: &str,
@@ -386,6 +392,52 @@ mod tests {
         let ids: Vec<u64> = fetch.entries.iter().map(|entry| entry.id).collect();
         assert_eq!(ids, vec![7], "a failed per-id lookup dropped the catalog");
         assert!(fetch.answered);
+    }
+
+    /// A lookup that never reached the store names its cause and URL; one the
+    /// store refused names the status.
+    #[test]
+    fn a_failed_per_id_lookup_warns_why_the_entry_is_unavailable() {
+        let (base, _requests) = serve(|target| {
+            if is_catalog(target) {
+                ok(ocs(1, &entry_xml(7)))
+            } else if target.contains("/content/data/880011") {
+                redirect("http://127.0.0.1:0/entry-880011")
+            } else {
+                not_found()
+            }
+        });
+        let warnings = [
+            format!(
+                "api: store entry 880011 is unavailable (error sending request): \
+                 {base}/content/data/880011"
+            ),
+            "api: store entry 880012 is unavailable: kde store returned error status 404"
+                .to_string(),
+        ];
+        let widgets = HashMap::from([
+            ("org.test.unsent".to_string(), 880_011),
+            ("org.test.refused".to_string(), 880_012),
+        ]);
+        let registry = HashMap::new();
+        let lookup = IdLookup {
+            widgets_id_table: &widgets,
+            registry_id_cache: &registry,
+        };
+        let components = ["org.test.unsent", "org.test.refused"]
+            .map(|directory| component("Widget", directory, ComponentType::PlasmaWidget, "1.0"));
+
+        let lines = captured_logs_while(|| {
+            fetch_store_entries(&client(&base), &components, &lookup).unwrap();
+        });
+
+        for warning in &warnings {
+            assert_eq!(
+                lines.iter().filter(|line| *line == warning).count(),
+                1,
+                "{warning}\n{lines:?}"
+            );
+        }
     }
 
     #[test]
