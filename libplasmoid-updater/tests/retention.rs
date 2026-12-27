@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Backup retention across one `update` run, in a sandboxed child process
 //! (see `common`).
 

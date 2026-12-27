@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Several components of one type updating in one run: their installs, with
 //! their backups and registry writes, run one at a time, so none of them
 //! loses its registry entry to another's rewrite of the shared file.

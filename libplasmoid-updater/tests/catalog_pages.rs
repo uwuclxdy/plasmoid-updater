@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Catalog paging through `check`, against the local fake KDE Store: the hard
 //! page cap, a catalog that answered with no entries at all, a widget filed
 //! only in the store's own 713 subcategory, and which requests count as the

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! What discovery writes to the log (see `common` for the sandboxed
 //! child-process harness).
 

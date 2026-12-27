@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Ctrl-C at the prompt as a host sees it: the prompt raises SIGINT in the
 //! calling process, so a host that has the signal blocked receives it through
 //! `sigwait` and gets an empty selection back instead of dying.

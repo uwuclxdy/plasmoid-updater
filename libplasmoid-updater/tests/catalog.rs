@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Store catalog handling through `check`, against the local fake KDE Store,
 //! each test in its own sandboxed child process (see `common`).
 

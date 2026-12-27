@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Black-box tests of the binary's output formats: `--json` on every
 //! subcommand that prints a result, `TOPGRADE_YES`, the help footer, and the
 //! colour rules on every terminal surface.

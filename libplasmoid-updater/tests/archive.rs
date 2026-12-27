@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! What the installer does with what the store serves: which download it
 //! picks, how it bounds it, and how it drives `kpackagetool6`, each test in
 //! its own sandboxed child process (see `common`).

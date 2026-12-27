@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Black-box tests of the `plasmoid-updater` binary: exit codes, the
 //! stdout/stderr split and logging, run in a sandboxed environment against
 //! the local fake KDE Store the library tests use.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! An update writes its KNewStuff entry into the file a symlinked registry
 //! leads to, leaving the link itself in place (see `common` for the sandboxed
 //! child-process harness).

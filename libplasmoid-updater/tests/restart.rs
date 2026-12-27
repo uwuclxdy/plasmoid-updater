@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! `restart_plasmashell` restarts the systemd user unit that actually runs
 //! plasmashell, the one whose main process owns `org.kde.plasmashell` on the
 //! session bus, refuses any other unit, and reports success only once a new

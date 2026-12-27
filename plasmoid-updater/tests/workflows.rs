@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Runs the release workflow's bash steps the way the Actions runner runs
 //! them, against a sandbox workspace shaped like this one, a fake `gh`, and a
 //! `cargo` whose `publish` is a fake (every other subcommand is the real

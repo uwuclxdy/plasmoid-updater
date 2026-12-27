@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Black-box tests of the binary's stream split, logging, exit codes and store
 //! access, run in sandboxed environments against the shared fake KDE Store.
 

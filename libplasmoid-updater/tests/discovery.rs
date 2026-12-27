@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Discovery keeps going when one KNewStuff registry file cannot be parsed
 //! (see `common` for the sandboxed child-process harness).
 

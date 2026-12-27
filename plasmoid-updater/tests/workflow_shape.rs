@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Structural checks on the release and CI workflows' YAML: job wiring,
 //! permissions, pins and flags that running a step's script cannot observe.
 

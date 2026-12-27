@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! An update run reports both the components it excluded and the ones it
 //! could not resolve in `UpdateResult::skipped` (see `common` for the
 //! sandboxed child-process harness).

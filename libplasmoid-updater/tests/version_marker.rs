@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! A store version that carries a leading marker (`v8.2.0`) is compared by its
 //! number through the public entry points, against a fake store, and the
 //! store's own text stays the version every record and report carries.

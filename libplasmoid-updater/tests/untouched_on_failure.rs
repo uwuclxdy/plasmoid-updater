@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! An update that fails before any step writes the component (its checksum,
 //! its extraction, a package check, a lookup of what the type installs from
 //! the unpacked tree) leaves the component as it was: no backup is taken and

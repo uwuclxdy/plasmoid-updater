@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! A failed KNewStuff registry rewrite is a component failure, not a silent
 //! success (see `common` for the sandboxed child-process harness).
 

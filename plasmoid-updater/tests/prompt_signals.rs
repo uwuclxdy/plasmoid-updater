@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! The selection prompt on a real pseudo-terminal: whatever ends the prompt,
 //! the terminal it put in raw mode is handed back as it was found.
 

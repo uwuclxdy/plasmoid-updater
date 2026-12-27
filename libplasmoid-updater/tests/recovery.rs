@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! What an interrupted earlier run leaves behind, and how the next run treats
 //! it, each test in its own sandboxed child process (see `common`).
 

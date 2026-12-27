@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! The install record a run keeps beside a component while it installs it:
 //! where it may sit, when a later run repairs from it, keeps it, warns about it
 //! or removes it, each run in a sandboxed child process (see `common`).

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! A wallpaper installed as a directory whose store entry now serves one
 //! image: the directory keeps its path and its metadata and holds the new
 //! image, and a wallpaper installed as one file keeps today's install. Each

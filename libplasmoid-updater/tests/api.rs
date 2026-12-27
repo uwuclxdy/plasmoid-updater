@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Drives the library's public entry points against a local fake KDE Store,
 //! each test in its own sandboxed child process (see `common`).
 

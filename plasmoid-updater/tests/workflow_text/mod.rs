@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! The workflow-text readers both workflow test crates share.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]

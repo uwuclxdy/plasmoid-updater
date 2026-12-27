@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Harness for the public-API tests: a sandboxed child process per test and a
 //! local fake KDE Store.
 //!

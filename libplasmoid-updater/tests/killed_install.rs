@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! A run killed while `kpackagetool6` writes a component: the next run puts
 //! the component back at its pre-run version before it installs anything,
 //! then updates it.
