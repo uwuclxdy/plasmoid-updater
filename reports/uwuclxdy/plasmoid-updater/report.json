@@ -1,13 +1,13 @@
 {
   "repository": "uwuclxdy/plasmoid-updater",
   "ref": "refs/heads/main",
-  "commit": "bfdd9509403e1b98010e51d3773107720b5a50c4",
+  "commit": "fae17bdb857092d4558c692637cc68a585772ad7",
   "base_ref": "refs/heads/main",
   "coverage": {
     "type": "loc",
     "format": "LCOV",
     "total": 17463,
-    "covered": 14112,
+    "covered": 14108,
     "files": [
       {
         "type": "loc",
@@ -23535,8 +23535,8 @@
             "type": "loc",
             "start_line": 663,
             "end_line": 663,
-            "count": 106,
-            "count_u64": 106
+            "count": 104,
+            "count_u64": 104
           },
           {
             "type": "loc",
@@ -29011,8 +29011,8 @@
             "type": "loc",
             "start_line": 313,
             "end_line": 313,
-            "count": 799,
-            "count_u64": 799
+            "count": 790,
+            "count_u64": 790
           },
           {
             "type": "loc",
@@ -29032,8 +29032,8 @@
             "type": "loc",
             "start_line": 317,
             "end_line": 317,
-            "count": 799,
-            "count_u64": 799
+            "count": 790,
+            "count_u64": 790
           },
           {
             "type": "loc",
@@ -29046,29 +29046,29 @@
             "type": "loc",
             "start_line": 319,
             "end_line": 319,
-            "count": 728,
-            "count_u64": 728
+            "count": 719,
+            "count_u64": 719
           },
           {
             "type": "loc",
             "start_line": 321,
             "end_line": 321,
-            "count": 728,
-            "count_u64": 728
+            "count": 719,
+            "count_u64": 719
           },
           {
             "type": "loc",
             "start_line": 322,
             "end_line": 322,
-            "count": 728,
-            "count_u64": 728
+            "count": 719,
+            "count_u64": 719
           },
           {
             "type": "loc",
             "start_line": 323,
             "end_line": 323,
-            "count": 728,
-            "count_u64": 728
+            "count": 719,
+            "count_u64": 719
           },
           {
             "type": "loc",
@@ -29081,15 +29081,15 @@
             "type": "loc",
             "start_line": 326,
             "end_line": 326,
-            "count": 728,
-            "count_u64": 728
+            "count": 719,
+            "count_u64": 719
           },
           {
             "type": "loc",
             "start_line": 327,
             "end_line": 327,
-            "count": 728,
-            "count_u64": 728
+            "count": 719,
+            "count_u64": 719
           },
           {
             "type": "loc",
@@ -29130,50 +29130,50 @@
             "type": "loc",
             "start_line": 333,
             "end_line": 333,
-            "count": 727,
-            "count_u64": 727
+            "count": 718,
+            "count_u64": 718
           },
           {
             "type": "loc",
             "start_line": 334,
             "end_line": 334,
-            "count": 727,
-            "count_u64": 727
+            "count": 718,
+            "count_u64": 718
           },
           {
             "type": "loc",
             "start_line": 335,
             "end_line": 335,
-            "count": 727,
-            "count_u64": 727
+            "count": 718,
+            "count_u64": 718
           },
           {
             "type": "loc",
             "start_line": 336,
             "end_line": 336,
-            "count": 727,
-            "count_u64": 727
+            "count": 718,
+            "count_u64": 718
           },
           {
             "type": "loc",
             "start_line": 337,
             "end_line": 337,
-            "count": 727,
-            "count_u64": 727
+            "count": 718,
+            "count_u64": 718
           },
           {
             "type": "loc",
             "start_line": 338,
             "end_line": 338,
-            "count": 727,
-            "count_u64": 727
+            "count": 718,
+            "count_u64": 718
           },
           {
             "type": "loc",
             "start_line": 339,
             "end_line": 339,
-            "count": 727,
-            "count_u64": 727
+            "count": 718,
+            "count_u64": 718
           },
           {
             "type": "loc",
@@ -32810,7 +32810,7 @@
         "file": "/home/runner/work/plasmoid-updater/plasmoid-updater/libplasmoid-updater/src/installer/install.rs",
         "normalized_path": "libplasmoid-updater/src/installer/install.rs",
         "total": 2133,
-        "covered": 1644,
+        "covered": 1640,
         "blocks": [
           {
             "type": "loc",
@@ -36876,8 +36876,8 @@
             "type": "loc",
             "start_line": 1126,
             "end_line": 1126,
-            "count": 167,
-            "count_u64": 167
+            "count": 166,
+            "count_u64": 166
           },
           {
             "type": "loc",
@@ -36890,15 +36890,15 @@
             "type": "loc",
             "start_line": 1128,
             "end_line": 1128,
-            "count": 1,
-            "count_u64": 1
+            "count": 0,
+            "count_u64": 0
           },
           {
             "type": "loc",
             "start_line": 1129,
             "end_line": 1129,
-            "count": 1,
-            "count_u64": 1
+            "count": 0,
+            "count_u64": 0
           },
           {
             "type": "loc",
@@ -36911,15 +36911,15 @@
             "type": "loc",
             "start_line": 1131,
             "end_line": 1131,
-            "count": 1,
-            "count_u64": 1
+            "count": 0,
+            "count_u64": 0
           },
           {
             "type": "loc",
             "start_line": 1132,
             "end_line": 1132,
-            "count": 1,
-            "count_u64": 1
+            "count": 0,
+            "count_u64": 0
           },
           {
             "type": "loc",
@@ -108167,8 +108167,8 @@
             "type": "loc",
             "start_line": 123,
             "end_line": 123,
-            "count": 975,
-            "count_u64": 975
+            "count": 966,
+            "count_u64": 966
           }
         ]
       },
@@ -108722,22 +108722,22 @@
             "type": "loc",
             "start_line": 144,
             "end_line": 144,
-            "count": 833,
-            "count_u64": 833
+            "count": 850,
+            "count_u64": 850
           },
           {
             "type": "loc",
             "start_line": 145,
             "end_line": 145,
-            "count": 1666,
-            "count_u64": 1666
+            "count": 1699,
+            "count_u64": 1699
           },
           {
             "type": "loc",
             "start_line": 146,
             "end_line": 146,
-            "count": 834,
-            "count_u64": 834
+            "count": 850,
+            "count_u64": 850
           },
           {
             "type": "loc",
@@ -108750,15 +108750,15 @@
             "type": "loc",
             "start_line": 149,
             "end_line": 149,
-            "count": 833,
-            "count_u64": 833
+            "count": 849,
+            "count_u64": 849
           },
           {
             "type": "loc",
             "start_line": 150,
             "end_line": 150,
-            "count": 833,
-            "count_u64": 833
+            "count": 849,
+            "count_u64": 849
           },
           {
             "type": "loc",
@@ -122914,195 +122914,195 @@
     "test_files": [
       {
         "code": 460,
-        "comment": 498,
-        "blank": 63,
+        "comment": 499,
+        "blank": 64,
         "path": "libplasmoid-updater/tests/api.rs",
         "language": "Rust"
       },
       {
         "code": 353,
-        "comment": 14,
-        "blank": 22,
+        "comment": 15,
+        "blank": 23,
         "path": "libplasmoid-updater/tests/archive.rs",
         "language": "Rust"
       },
       {
         "code": 36,
-        "comment": 4,
-        "blank": 5,
+        "comment": 5,
+        "blank": 6,
         "path": "libplasmoid-updater/tests/catalog.rs",
         "language": "Rust"
       },
       {
         "code": 45,
-        "comment": 7,
-        "blank": 6,
+        "comment": 8,
+        "blank": 7,
         "path": "libplasmoid-updater/tests/catalog_pages.rs",
         "language": "Rust"
       },
       {
         "code": 688,
-        "comment": 117,
-        "blank": 50,
+        "comment": 118,
+        "blank": 51,
         "path": "libplasmoid-updater/tests/common/mod.rs",
         "language": "Rust"
       },
       {
         "code": 173,
-        "comment": 11,
-        "blank": 18,
+        "comment": 12,
+        "blank": 19,
         "path": "libplasmoid-updater/tests/discovery.rs",
         "language": "Rust"
       },
       {
         "code": 1630,
-        "comment": 141,
-        "blank": 120,
+        "comment": 142,
+        "blank": 121,
         "path": "libplasmoid-updater/tests/install_record.rs",
         "language": "Rust"
       },
       {
         "code": 134,
-        "comment": 10,
-        "blank": 17,
+        "comment": 11,
+        "blank": 18,
         "path": "libplasmoid-updater/tests/killed_install.rs",
         "language": "Rust"
       },
       {
         "code": 126,
-        "comment": 5,
-        "blank": 17,
+        "comment": 6,
+        "blank": 18,
         "path": "libplasmoid-updater/tests/logging.rs",
         "language": "Rust"
       },
       {
         "code": 99,
-        "comment": 4,
-        "blank": 10,
+        "comment": 5,
+        "blank": 11,
         "path": "libplasmoid-updater/tests/recovery.rs",
         "language": "Rust"
       },
       {
         "code": 50,
-        "comment": 4,
-        "blank": 12,
+        "comment": 5,
+        "blank": 13,
         "path": "libplasmoid-updater/tests/registry_write.rs",
         "language": "Rust"
       },
       {
         "code": 411,
-        "comment": 52,
-        "blank": 50,
+        "comment": 53,
+        "blank": 51,
         "path": "libplasmoid-updater/tests/restart.rs",
         "language": "Rust"
       },
       {
         "code": 83,
-        "comment": 5,
-        "blank": 17,
+        "comment": 6,
+        "blank": 18,
         "path": "libplasmoid-updater/tests/retention.rs",
         "language": "Rust"
       },
       {
         "code": 127,
-        "comment": 13,
-        "blank": 18,
+        "comment": 14,
+        "blank": 19,
         "path": "libplasmoid-updater/tests/select_host.rs",
         "language": "Rust"
       },
       {
         "code": 158,
-        "comment": 12,
-        "blank": 13,
+        "comment": 13,
+        "blank": 14,
         "path": "libplasmoid-updater/tests/serial_installs.rs",
         "language": "Rust"
       },
       {
         "code": 67,
-        "comment": 5,
-        "blank": 11,
+        "comment": 6,
+        "blank": 12,
         "path": "libplasmoid-updater/tests/skipped.rs",
         "language": "Rust"
       },
       {
         "code": 81,
-        "comment": 5,
-        "blank": 11,
+        "comment": 6,
+        "blank": 12,
         "path": "libplasmoid-updater/tests/symlinked_registry.rs",
         "language": "Rust"
       },
       {
         "code": 274,
-        "comment": 23,
-        "blank": 23,
+        "comment": 24,
+        "blank": 24,
         "path": "libplasmoid-updater/tests/untouched_on_failure.rs",
         "language": "Rust"
       },
       {
         "code": 198,
-        "comment": 15,
-        "blank": 24,
+        "comment": 16,
+        "blank": 25,
         "path": "libplasmoid-updater/tests/version_marker.rs",
         "language": "Rust"
       },
       {
         "code": 150,
-        "comment": 662,
-        "blank": 65,
+        "comment": 663,
+        "blank": 66,
         "path": "libplasmoid-updater/tests/wallpaper_shape.rs",
         "language": "Rust"
       },
       {
         "code": 611,
-        "comment": 23,
-        "blank": 49,
+        "comment": 24,
+        "blank": 50,
         "path": "plasmoid-updater/tests/cli.rs",
         "language": "Rust"
       },
       {
         "code": 129,
-        "comment": 7,
-        "blank": 18,
+        "comment": 8,
+        "blank": 19,
         "path": "plasmoid-updater/tests/cli_output.rs",
         "language": "Rust"
       },
       {
         "code": 506,
-        "comment": 33,
-        "blank": 45,
+        "comment": 34,
+        "blank": 46,
         "path": "plasmoid-updater/tests/cli_streams.rs",
         "language": "Rust"
       },
       {
         "code": 160,
-        "comment": 21,
-        "blank": 23,
+        "comment": 22,
+        "blank": 24,
         "path": "plasmoid-updater/tests/prompt_signals.rs",
         "language": "Rust"
       },
       {
         "code": 630,
-        "comment": 77,
-        "blank": 28,
+        "comment": 78,
+        "blank": 29,
         "path": "plasmoid-updater/tests/workflow_shape.rs",
         "language": "Rust"
       },
       {
         "code": 18,
-        "comment": 4,
-        "blank": 6,
+        "comment": 5,
+        "blank": 7,
         "path": "plasmoid-updater/tests/workflow_text/mod.rs",
         "language": "Rust"
       },
       {
         "code": 331,
-        "comment": 27,
-        "blank": 23,
+        "comment": 28,
+        "blank": 24,
         "path": "plasmoid-updater/tests/workflows.rs",
         "language": "Rust"
       }
     ]
   },
-  "test_execution_time": 63000000000,
-  "timestamp": "2026-12-27T13:47:05.040517496Z"
+  "test_execution_time": 54000000000,
+  "timestamp": "2026-12-27T14:44:27.133993997Z"
 }
