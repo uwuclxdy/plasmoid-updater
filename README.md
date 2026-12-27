@@ -165,7 +165,7 @@ Run `topgrade --edit-config` and add the following under `[commands]`:
 "Plasmoids System" = "plasmoid-updater update -y --system"
 ```
 
-![](images/topgrade_custom_step.png)
+![](https://raw.githubusercontent.com/uwuclxdy/plasmoid-updater/main/images/topgrade_custom_step.png)
 
 ## Supported (Updatable) Components
 
