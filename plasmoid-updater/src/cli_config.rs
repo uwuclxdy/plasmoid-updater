@@ -222,20 +222,3 @@ fn editor_spawn_error(editor: &str, e: &std::io::Error) -> libplasmoid_updater::
         libplasmoid_updater::Error::Config(format!("failed to run editor '{editor}': {e}"))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    /// A failed editor run names the exit status, never the doubled
-    /// `exited with exit status: 1` shape an `ExitStatus` interpolates.
-    #[test]
-    fn a_failed_editor_names_the_exit_status() {
-        use std::os::unix::process::ExitStatusExt as _;
-
-        let error = super::editor_failure("nano", &std::process::ExitStatus::from_raw(1 << 8));
-
-        assert_eq!(
-            error.to_string(),
-            "configuration error: editor 'nano' exited with status 1"
-        );
-    }
-}

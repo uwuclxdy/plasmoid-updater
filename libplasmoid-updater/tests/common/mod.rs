@@ -90,11 +90,6 @@ impl Sandbox {
         self.root.path().join("home")
     }
 
-    /// The sandbox's `XDG_CONFIG_HOME`, a run root of its own.
-    pub(crate) fn xdg_config_home(&self) -> PathBuf {
-        self.root.path().join("config")
-    }
-
     /// The sandbox's `XDG_CACHE_HOME`, where backups land.
     pub fn cache_dir(&self) -> PathBuf {
         self.root.path().join("cache")
@@ -204,7 +199,16 @@ impl Sandbox {
     /// Re-runs this test binary filtered to `test` inside the sandbox, and
     /// panics with the child's output unless it ran the test body to the end.
     pub fn run_child(&self, test: &str, store_url: &str) {
-        self.run_child_with_data_home(test, store_url, &self.root.path().join("data"));
+        let marker = self.child_marker();
+        let output = self.child_command(test, store_url).output().unwrap();
+        assert!(
+            output.status.success() && marker.exists(),
+            "child run of {test} failed ({}; body completed: {})\n--- stdout\n{}\n--- stderr\n{}",
+            output.status,
+            marker.exists(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 
     /// Starts this test binary filtered to `test` inside the sandbox without
@@ -237,26 +241,6 @@ impl Sandbox {
     /// The file a child run writes once its body ran to the end.
     pub(crate) fn child_marker(&self) -> PathBuf {
         self.root.path().join("child-done")
-    }
-
-    /// Like [`run_child`](Self::run_child), with `XDG_DATA_HOME` overridden to
-    /// `data_home` (the later `env` wins over [`command`](Self::command)'s
-    /// default), for a test that needs a differently-spelled data directory.
-    pub fn run_child_with_data_home(&self, test: &str, store_url: &str, data_home: &Path) {
-        let marker = self.child_marker();
-        let output = self
-            .child_command(test, store_url)
-            .env("XDG_DATA_HOME", data_home)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success() && marker.exists(),
-            "child run of {test} failed ({}; body completed: {})\n--- stdout\n{}\n--- stderr\n{}",
-            output.status,
-            marker.exists(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
     }
 }
 
@@ -305,15 +289,6 @@ pub struct CatalogWidget {
     pub version: &'static str,
 }
 
-/// What `<meta><totalitems>` reports on a catalog page.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum TotalItems {
-    /// The page's own item count: one entry on a listing page, zero otherwise.
-    Default,
-    /// A fixed count on every page.
-    Items(u32),
-}
-
 /// One store entry the fake store serves beyond the fake color scheme: listed
 /// in the catalog under `type_id`, answered by its per-id lookup, and
 /// downloadable as a `.tar.gz` of `files`.
@@ -340,30 +315,12 @@ pub struct Listing {
     pub in_catalog: bool,
     /// Whether the per-id lookup answers `503 Service Unavailable`.
     pub per_id_fails: bool,
-    /// How many per-id lookups answer `503` before the lookup succeeds.
-    pub per_id_fails_first: usize,
-    /// Whether the per-id lookup closes the connection without answering.
-    pub per_id_drops: bool,
-    /// Whether the per-id lookup redirects to a port nothing listens on, so
-    /// following the redirect fails to connect while the catalog answered.
-    pub per_id_connects_nowhere: bool,
-    /// Whether the per-id lookup answers with a `200` status line and then
-    /// drops the connection mid-body.
-    pub per_id_drops_mid_body: bool,
-    /// Whether the catalog listing redirects to a port nothing listens on, so
-    /// following the redirect fails to connect while the store is up.
-    pub catalog_connects_nowhere: bool,
     /// Whether the first catalog page answers `200 OK` with a body that is
     /// not OCS XML.
     pub catalog_garbage: bool,
-    /// Whether a download request is held open for a minute before any byte
-    /// of the answer is sent.
-    pub download_stalls: bool,
     /// A widget entry the category listing serves when the query names its
     /// subcategory id.
     pub widget: Option<CatalogWidget>,
-    /// The `<totalitems>` every catalog page reports.
-    pub total_items: TotalItems,
     /// The color scheme's `<download_version1>`; `None` serves `version`.
     pub link_version: Option<&'static str>,
     /// Whether the color scheme's entry omits `<downloadmd5sum1>`.
@@ -373,28 +330,18 @@ pub struct Listing {
     pub size_kb_override: Option<u64>,
     /// Zero bytes appended to the served color scheme archive.
     pub download_padding: usize,
-    /// When set, the color scheme's download is a `.tar.gz` of these archive
-    /// members, `(relative path, contents)`, in place of the default archive.
-    pub scheme_files: Option<&'static [(&'static str, &'static str)]>,
     /// When set, the color scheme's download serves these bytes in place of
-    /// the default archive or the one `scheme_files` describes.
+    /// the default archive.
     pub scheme_download: Option<&'static [u8]>,
     /// When set, the widget download is a Plasma widget package whose
     /// `KPlugin.Id` is this value, named and versioned as `widget` says.
     pub widget_package_id: Option<&'static str>,
-    /// When set, the widget package's `metadata.json` is a symlink to a file
-    /// outside the package, beside a regular `metadata.desktop`.
-    pub widget_metadata_symlink: bool,
     /// When set, the widget package carries a chain of links that each stay
     /// inside the package root on paper but resolve outside it.
     pub widget_package_link: bool,
     /// When set, the widget download serves these bytes in place of the
     /// package `widget_package_id` describes.
     pub(crate) widget_download: Option<&'static [u8]>,
-    /// When set, the widget download is a `.tar.gz` of these archive members,
-    /// `(relative path, contents)`, in place of the package
-    /// `widget_package_id` describes.
-    pub(crate) widget_files: Option<&'static [(&'static str, &'static str)]>,
     /// The `<downloadmd5sum1>` the widget entry advertises; `None` advertises
     /// none.
     pub(crate) widget_md5: Option<&'static str>,
@@ -416,26 +363,16 @@ impl Default for Listing {
             md5_override: None,
             in_catalog: true,
             per_id_fails: false,
-            per_id_fails_first: 0,
-            per_id_drops: false,
-            per_id_connects_nowhere: false,
-            per_id_drops_mid_body: false,
-            catalog_connects_nowhere: false,
             catalog_garbage: false,
-            download_stalls: false,
             widget: None,
-            total_items: TotalItems::Default,
             link_version: None,
             no_md5: false,
             size_kb_override: None,
             download_padding: 0,
-            scheme_files: None,
             scheme_download: None,
             widget_package_id: None,
-            widget_metadata_symlink: false,
             widget_package_link: false,
             widget_download: None,
-            widget_files: None,
             widget_md5: None,
             extras: Vec::new(),
             extras_download_barrier: 0,
@@ -454,9 +391,7 @@ impl FakeStore {
     pub fn start(listing: Listing) -> Self {
         let mut archive = listing
             .scheme_download
-            .map(<[u8]>::to_vec)
-            .or_else(|| listing.scheme_files.map(files_archive))
-            .unwrap_or_else(scheme_archive);
+            .map_or_else(scheme_archive, <[u8]>::to_vec);
         let size_kb = listing
             .size_kb_override
             .unwrap_or_else(|| archive.len().div_ceil(1024) as u64);
@@ -471,15 +406,11 @@ impl FakeStore {
         };
         let widget_archive = listing.widget_download.map(<[u8]>::to_vec).or_else(|| {
             let widget = listing.widget?;
-            if let Some(files) = listing.widget_files {
-                return Some(files_archive(files));
-            }
             let id = listing.widget_package_id?;
             Some(widget_archive(
                 id,
                 widget.name,
                 widget.version,
-                listing.widget_metadata_symlink,
                 listing.widget_package_link,
             ))
         });
@@ -530,14 +461,7 @@ impl FakeStore {
             extras,
             in_catalog: listing.in_catalog,
             per_id_fails: listing.per_id_fails,
-            per_id_fails_left: AtomicUsize::new(listing.per_id_fails_first),
-            per_id_drops: listing.per_id_drops,
-            per_id_connects_nowhere: listing.per_id_connects_nowhere,
-            per_id_drops_mid_body: listing.per_id_drops_mid_body,
-            catalog_connects_nowhere: listing.catalog_connects_nowhere,
             catalog_garbage: listing.catalog_garbage,
-            download_stalls: listing.download_stalls,
-            total_items: listing.total_items,
             catalog_requests: AtomicUsize::new(0),
             extras_barrier: listing.extras_download_barrier,
             extras_arrived: Mutex::new(0),
@@ -688,10 +612,6 @@ struct ServedExtra {
     archive: Vec<u8>,
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each bool is one independent fake-store switch the server reads per request"
-)]
 struct Served {
     entry: String,
     widget: Option<(u16, String)>,
@@ -700,14 +620,7 @@ struct Served {
     extras: Vec<ServedExtra>,
     in_catalog: bool,
     per_id_fails: bool,
-    per_id_fails_left: AtomicUsize,
-    per_id_drops: bool,
-    per_id_connects_nowhere: bool,
-    per_id_drops_mid_body: bool,
-    catalog_connects_nowhere: bool,
     catalog_garbage: bool,
-    download_stalls: bool,
-    total_items: TotalItems,
     catalog_requests: AtomicUsize,
     extras_barrier: usize,
     extras_arrived: Mutex<usize>,
@@ -756,7 +669,6 @@ fn serve(mut stream: TcpStream, served: &Served) {
     }
     let target = request_line.split_whitespace().nth(1).unwrap_or("");
     let entry = served.entry.as_str();
-    let mut location: Option<String> = None;
     let (status, body): (&str, Vec<u8>) = if target == "/dl/fake-widget.tar.gz"
         && let Some(widget_archive) = &served.widget_archive
     {
@@ -769,26 +681,9 @@ fn serve(mut stream: TcpStream, served: &Served) {
         served.wait_for_extras_barrier();
         ("200 OK", extra.archive.clone())
     } else if target.starts_with("/dl/") {
-        if served.download_stalls {
-            std::thread::sleep(std::time::Duration::from_secs(60));
-        }
         ("200 OK", served.archive.clone())
     } else if target == format!("/ocs/v1/content/data/{SCHEME_ID}") {
-        let fail_now = served
-            .per_id_fails_left
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok();
-        if served.per_id_connects_nowhere {
-            location = Some(dead_store_url());
-            ("302 Found", Vec::new())
-        } else if served.per_id_drops_mid_body {
-            let head = "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n";
-            let _ = stream.write_all(head.as_bytes());
-            let _ = stream.write_all(b"<ocs><meta>");
-            return;
-        } else if served.per_id_drops {
-            return;
-        } else if served.per_id_fails || fail_now {
+        if served.per_id_fails {
             ("503 Service Unavailable", Vec::new())
         } else {
             ("200 OK", ocs(Some(1), entry).into_bytes())
@@ -801,55 +696,43 @@ fn serve(mut stream: TcpStream, served: &Served) {
         ("200 OK", ocs(Some(1), &extra.xml).into_bytes())
     } else if let Some(query) = target.strip_prefix("/ocs/v1/content/data?") {
         served.catalog_requests.fetch_add(1, Ordering::SeqCst);
-        if served.catalog_connects_nowhere {
-            location = Some(dead_store_url());
-            ("302 Found", Vec::new())
+        let names = |category: u16| {
+            query
+                .split('&')
+                .filter_map(|kv| kv.strip_prefix("categories="))
+                .flat_map(|cats| cats.split('x'))
+                .any(|cat| cat == category.to_string())
+        };
+        let first_page = query.split('&').any(|kv| kv == "page=0");
+        let mut content = String::new();
+        let mut listed = 0u32;
+        if first_page && served.in_catalog && names(COLOR_SCHEME_CATEGORY) {
+            content.push_str(entry);
+            listed += 1;
+        }
+        if first_page
+            && let Some((type_id, widget)) = &served.widget
+            && names(*type_id)
+        {
+            content.push_str(widget);
+            listed += 1;
+        }
+        for extra in &served.extras {
+            if first_page && names(extra.type_id) {
+                content.push_str(&extra.xml);
+                listed += 1;
+            }
+        }
+        if first_page && served.catalog_garbage {
+            ("200 OK", b"<html>maintenance</html>".to_vec())
         } else {
-            let names = |category: u16| {
-                query
-                    .split('&')
-                    .filter_map(|kv| kv.strip_prefix("categories="))
-                    .flat_map(|cats| cats.split('x'))
-                    .any(|cat| cat == category.to_string())
-            };
-            let first_page = query.split('&').any(|kv| kv == "page=0");
-            let mut content = String::new();
-            let mut listed = 0u32;
-            if first_page && served.in_catalog && names(COLOR_SCHEME_CATEGORY) {
-                content.push_str(entry);
-                listed += 1;
-            }
-            if first_page
-                && let Some((type_id, widget)) = &served.widget
-                && names(*type_id)
-            {
-                content.push_str(widget);
-                listed += 1;
-            }
-            for extra in &served.extras {
-                if first_page && names(extra.type_id) {
-                    content.push_str(&extra.xml);
-                    listed += 1;
-                }
-            }
-            let total = match served.total_items {
-                TotalItems::Items(items) => Some(items),
-                TotalItems::Default => Some(listed),
-            };
-            if first_page && served.catalog_garbage {
-                ("200 OK", b"<html>maintenance</html>".to_vec())
-            } else {
-                ("200 OK", ocs(total, &content).into_bytes())
-            }
+            ("200 OK", ocs(Some(listed), &content).into_bytes())
         }
     } else {
         ("404 Not Found", Vec::new())
     };
-    let location_header = location
-        .map(|url| format!("Location: {url}\r\n"))
-        .unwrap_or_default();
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{location_header}\r\n",
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes());
@@ -893,7 +776,7 @@ fn xml_text(text: &str) -> String {
 
 /// A `.tar.gz` holding `files`, each at its relative path, built with the
 /// system `tar`.
-pub(crate) fn files_archive(files: &[(&str, &str)]) -> Vec<u8> {
+fn files_archive(files: &[(&str, &str)]) -> Vec<u8> {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src");
     let mut roots = std::collections::BTreeSet::new();
@@ -927,16 +810,9 @@ fn scheme_archive() -> Vec<u8> {
 
 /// A `.tar.gz` holding a Plasma widget package directory `<id>/` whose
 /// `metadata.json` carries `id`, `name` and `version`, built with the system
-/// `tar`. With `symlinked_metadata`, that file is a link out of the package
-/// beside a regular `metadata.desktop`. With `escaping_links`, `contents/ui`
-/// holds a chain of links that lands outside the package.
-fn widget_archive(
-    id: &str,
-    name: &str,
-    version: &str,
-    symlinked_metadata: bool,
-    escaping_links: bool,
-) -> Vec<u8> {
+/// `tar`. With `escaping_links`, `contents/ui` holds a chain of links that
+/// lands outside the package.
+fn widget_archive(id: &str, name: &str, version: &str, escaping_links: bool) -> Vec<u8> {
     let dir = tempfile::tempdir().unwrap();
     let package = dir.path().join("src").join(id);
     std::fs::create_dir_all(package.join("contents/ui")).unwrap();
@@ -947,16 +823,6 @@ fn widget_archive(
         ),
     )
     .unwrap();
-    if symlinked_metadata {
-        let metadata = package.join("metadata.json");
-        std::fs::remove_file(&metadata).unwrap();
-        std::os::unix::fs::symlink("../outside.json", &metadata).unwrap();
-        std::fs::write(
-            package.join("metadata.desktop"),
-            format!("[Desktop Entry]\nX-KDE-PluginInfo-Name={id}\n"),
-        )
-        .unwrap();
-    }
     std::fs::write(
         package.join("contents/ui/main.qml"),
         "import QtQuick\nItem {}\n",

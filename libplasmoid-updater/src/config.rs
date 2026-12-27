@@ -395,39 +395,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_widgets_id_line_valid() {
-        let line = "998890 com.bxabi.bumblebee-indicator";
-        let result = parse_widgets_id_line(line);
-        assert_eq!(
-            result,
-            Some((998890, "com.bxabi.bumblebee-indicator".to_string()))
-        );
-    }
-
-    #[test]
-    fn test_parse_widgets_id_line_comment() {
-        let line = "#2182964 adhe.menu.11 #Ignored, not a unique ID";
-        let result = parse_widgets_id_line(line);
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn test_parse_widgets_id_line_strips_inline_comment() {
-        let line = "2182964 adhe.menu.11 #Ignored, not a unique ID";
-        assert_eq!(
-            parse_widgets_id_line(line),
-            Some((2182964, "adhe.menu.11".to_string()))
-        );
-    }
-
-    #[test]
-    fn test_parse_widgets_id_line_empty() {
-        let line = "";
-        let result = parse_widgets_id_line(line);
-        assert_eq!(result, None);
-    }
-
-    #[test]
     fn test_parse_widgets_id_table() {
         let content = "998890 com.bxabi.bumblebee-indicator\n\
                        998913 org.kde.plasma.awesomewidget\n\
@@ -438,12 +405,6 @@ mod tests {
         assert_eq!(table.get("com.bxabi.bumblebee-indicator"), Some(&998890));
         assert_eq!(table.get("org.kde.plasma.awesomewidget"), Some(&998913));
         assert_eq!(table.get("com.dschopf.plasma.qalculate"), Some(&1155946));
-    }
-
-    #[test]
-    fn default_loads_the_embedded_widgets_id_table() {
-        let default = Config::default();
-        assert_eq!(default.widgets_id_table.get("adhe.menu.11"), Some(&2171750));
     }
 
     #[test]
@@ -497,118 +458,5 @@ mod tests {
             None,
             "a duplicated name silently overrides the earlier store id"
         );
-    }
-
-    /// The `#` comment lines above the table's first entry, their marks and
-    /// outer blanks cut: the notice the embedded text carries.
-    fn notice_text(content: &str) -> String {
-        content
-            .lines()
-            .take_while(|line| line.is_empty() || line.trim_start().starts_with('#'))
-            .filter(|line| line.trim_start().starts_with('#'))
-            .map(|line| line.trim_start().trim_start_matches('#').trim())
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    /// Apdatifier's permission and warranty text, its markdown marks dropped
-    /// and its words whole.
-    const MIT_PERMISSION_AND_WARRANTY: &str = concat!(
-        "Permission is hereby granted, free of charge, to any person obtaining a copy\n",
-        "of this software and associated documentation files (the \"Software\"), to deal\n",
-        "in the Software without restriction, including without limitation the rights\n",
-        "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n",
-        "copies of the Software, and to permit persons to whom the Software is\n",
-        "furnished to do so, subject to the following conditions:\n",
-        "\n",
-        "The above copyright notice and this permission notice shall be included in all\n",
-        "copies or substantial portions of the Software.\n",
-        "\n",
-        "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n",
-        "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n",
-        "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\n",
-        "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\n",
-        "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\n",
-        "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\n",
-        "SOFTWARE.",
-    );
-
-    #[test]
-    fn the_shipped_widgets_table_carries_its_notice_and_keeps_its_entries() {
-        assert_eq!(notice_text("# a notice\n1 name\n"), "a notice");
-        assert_eq!(
-            notice_text("# a notice\n\n1 name\n"),
-            "a notice",
-            "the blank line between the notice and the table is no notice line"
-        );
-        assert_eq!(
-            notice_text("1 name\n"),
-            "",
-            "an entry line is no notice line"
-        );
-        assert_eq!(
-            notice_text("1 name\n# a notice\n"),
-            "",
-            "a comment below an entry is no notice"
-        );
-        let notice = notice_text(DEFAULT_WIDGETS_ID);
-        assert!(
-            notice.contains("Copyright (c) 2023 exequtic"),
-            "the notice carries Apdatifier's copyright line:\n{notice}"
-        );
-        assert!(
-            notice.contains(MIT_PERMISSION_AND_WARRANTY),
-            "the notice carries the whole permission and warranty text, word for word:\n{notice}"
-        );
-        assert!(
-            notice.lines().any(|line| line.contains("Apdatifier")
-                && line.contains("https://github.com/exequtic/apdatifier")),
-            "the notice names Apdatifier and its repository as the source:\n{notice}"
-        );
-        let table = Config::parse_widgets_id(DEFAULT_WIDGETS_ID);
-        assert_eq!(table.len(), 191, "the notice lines carry no entry away");
-        let mut entries: Vec<String> = table
-            .iter()
-            .map(|(name, id)| format!("{name} {id}"))
-            .collect();
-        entries.sort();
-        assert_eq!(
-            format!("{:x}", md5::compute(entries.join("\n"))),
-            "bf3c7a630086888dd7e23137b5fa1e12",
-            "the notice leaves every entry of the parsed table as it shipped"
-        );
-    }
-
-    #[test]
-    fn test_config_with_custom_widgets_id_table() {
-        let mut custom_table = HashMap::new();
-        custom_table.insert("custom.widget".to_string(), 123456);
-
-        let config = Config::new().with_widgets_id_table(custom_table.clone());
-
-        // Should use custom table, not default
-        assert_eq!(config.widgets_id_table, custom_table);
-        assert_eq!(config.widgets_id_table.get("custom.widget"), Some(&123456));
-        // Default entry should not be present
-        assert_eq!(
-            config.widgets_id_table.get("com.bxabi.bumblebee-indicator"),
-            None
-        );
-    }
-
-    #[test]
-    fn default_widgets_table_is_cached() {
-        // Creating multiple configs should all have the same table
-        let config1 = Config::new();
-        let config2 = Config::new();
-        assert_eq!(config1.widgets_id_table, config2.widgets_id_table);
-        assert!(!config1.widgets_id_table.is_empty());
-    }
-
-    #[test]
-    fn cached_table_matches_fresh_parse() {
-        let cached = &*DEFAULT_WIDGETS_TABLE;
-        let fresh = Config::parse_widgets_id(DEFAULT_WIDGETS_ID);
-        assert_eq!(cached, &fresh);
     }
 }

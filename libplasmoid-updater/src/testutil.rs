@@ -31,13 +31,6 @@ pub(crate) enum Framing {
     /// Chunked transfer encoding and no `Content-Length`, as the live store's
     /// answers are.
     Chunked,
-    /// A `Content-Length` promising more than the body sends before closing,
-    /// so the reader sees the body break off.
-    CutShort,
-    /// A `Content-Length` matching the body, written one byte every given
-    /// interval, so each read returns quickly while the whole answer takes far
-    /// longer than one.
-    Dripped(Duration),
 }
 
 /// A `200 OK` carrying `body`.
@@ -56,67 +49,6 @@ pub(crate) fn chunked(body: impl Into<String>) -> Reply {
     Reply {
         framing: Framing::Chunked,
         ..ok(body)
-    }
-}
-
-/// A `200 OK` whose `Content-Length` promises a longer body than it sends.
-pub(crate) fn cut_short(body: impl Into<String>) -> Reply {
-    Reply {
-        framing: Framing::CutShort,
-        ..ok(body)
-    }
-}
-
-/// A `200 OK` sending `body` one byte every `per_byte`.
-pub(crate) fn dripped(body: impl Into<String>, per_byte: Duration) -> Reply {
-    Reply {
-        framing: Framing::Dripped(per_byte),
-        ..ok(body)
-    }
-}
-
-/// `reply`, its head written after `delay`.
-pub(crate) fn delayed(mut reply: Reply, delay: Duration) -> Reply {
-    reply.delay = delay;
-    reply
-}
-
-/// A `200 OK` carrying `body` and one extra header.
-pub(crate) fn ok_with_header(body: impl Into<String>, name: &'static str, value: &str) -> Reply {
-    Reply {
-        headers: vec![(name, value.to_string())],
-        ..ok(body)
-    }
-}
-
-/// A response carrying `status` and nothing else.
-pub(crate) fn with_status(status: u16) -> Reply {
-    Reply { status, ..ok("") }
-}
-
-/// A `429 Too Many Requests`, carrying `retry_after` when given.
-pub(crate) fn too_many_requests(retry_after: Option<&str>) -> Reply {
-    let mut reply = with_status(429);
-    if let Some(value) = retry_after {
-        reply.headers.push(("Retry-After", value.to_string()));
-    }
-    reply
-}
-
-/// A `404 Not Found` with an empty body.
-pub(crate) fn not_found() -> Reply {
-    Reply {
-        status: 404,
-        ..ok("")
-    }
-}
-
-/// A `302 Found` pointing at `location`.
-pub(crate) fn redirect(location: &str) -> Reply {
-    Reply {
-        status: 302,
-        headers: vec![("Location", location.to_string())],
-        ..ok("")
     }
 }
 
@@ -181,11 +113,8 @@ fn answer_request<F: Fn(&str) -> Reply>(
     } = respond(target);
     let mut head = format!("HTTP/1.1 {status} {}\r\n", reason(status));
     match framing {
-        Framing::Length | Framing::Dripped(_) => {
-            write!(head, "Content-Length: {}\r\n", body.len())
-        }
+        Framing::Length => write!(head, "Content-Length: {}\r\n", body.len()),
         Framing::Chunked => write!(head, "Transfer-Encoding: chunked\r\n"),
-        Framing::CutShort => write!(head, "Content-Length: {}\r\n", body.len() + 4096),
     }
     .expect("writing to a String cannot fail");
     for (name, value) in headers {
@@ -203,14 +132,7 @@ fn answer_request<F: Fn(&str) -> Reply>(
             }
             stream.write_all(b"0\r\n\r\n")
         }
-        Framing::Dripped(per_byte) => {
-            for byte in body.as_bytes().chunks(1) {
-                write_counted(&mut stream, byte, written)?;
-                std::thread::sleep(per_byte);
-            }
-            Ok(())
-        }
-        Framing::Length | Framing::CutShort => write_counted(&mut stream, body.as_bytes(), written),
+        Framing::Length => write_counted(&mut stream, body.as_bytes(), written),
     }
 }
 

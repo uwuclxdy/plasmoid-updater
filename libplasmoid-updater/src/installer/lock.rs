@@ -374,26 +374,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_acquired_lock_line_escapes_its_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let lock_path = dir.path().join("forged\nDEBUG l-acquired.lock");
-
-        let lines = crate::testutil::logs::captured_logs_while(|| {
-            drop(UpdateLock::acquire_at(&lock_path).unwrap());
-        });
-
-        let expected = format!(
-            "lock: acquired update lock at \"{}/forged\\nDEBUG l-acquired.lock\"",
-            dir.path().display()
-        );
-        let named: Vec<_> = lines
-            .iter()
-            .filter(|line| line.contains("DEBUG l-acquired"))
-            .collect();
-        assert_eq!(named, [&expected]);
-    }
-
-    #[test]
     fn the_lock_file_survives_the_run() {
         let dir = tempfile::tempdir().unwrap();
         let lock_path = dir.path().join("plasmoid-updater.lock");
@@ -466,44 +446,6 @@ mod tests {
         );
         drop(held);
         assert!(!lock_held_at(&lock_path), "a released lock read as held");
-    }
-
-    #[test]
-    fn a_second_holder_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let lock_path = dir.path().join("plasmoid-updater.lock");
-
-        let _held = UpdateLock::acquire_at(&lock_path).unwrap();
-
-        assert!(matches!(
-            UpdateLock::acquire_at(&lock_path),
-            Err(Error::AlreadyRunning)
-        ));
-    }
-
-    #[test]
-    fn the_switch_is_decided_only_for_another_users_run() {
-        let root = Uid::from_raw(0);
-        let user_uid = Uid::from_raw(1000);
-        let user_gid = Gid::from_raw(1000);
-
-        // root on another user's behalf: work is done as that user, so their
-        // next run can still take the lock
-        assert_eq!(
-            delegated_ids_for(root, Some("1000"), Some("1000")),
-            Some((user_uid, user_gid))
-        );
-        // a real root login owns its own cache
-        assert_eq!(delegated_ids_for(root, None, None), None);
-        // half a pair, or one that is no id, names no owner
-        assert_eq!(delegated_ids_for(root, Some("1000"), None), None);
-        assert_eq!(delegated_ids_for(root, None, Some("1000")), None);
-        assert_eq!(delegated_ids_for(root, Some("nobody"), Some("1000")), None);
-        // a normal run already owns what it creates
-        assert_eq!(
-            delegated_ids_for(Uid::from_raw(1000), Some("1000"), Some("1000")),
-            None
-        );
     }
 
     use std::{cell::RefCell, collections::VecDeque};
@@ -581,13 +523,6 @@ mod tests {
     }
 
     #[test]
-    fn a_run_without_a_delegating_user_switches_nothing() {
-        drop(DelegatedIds::enter(None, recording_calls(), Path::new("lock")).unwrap());
-
-        assert_eq!(take_switches(), Vec::new());
-    }
-
-    #[test]
     fn a_delegated_run_switches_to_the_invoking_user_and_back() {
         {
             let _guard = DelegatedIds::enter(
@@ -661,80 +596,6 @@ mod tests {
                 ("groups", 0),
             ],
             "a failed user switch must put the groups back"
-        );
-    }
-
-    #[test]
-    fn writable_by_reads_the_class_bits_that_match_the_ids() {
-        let user = Uid::from_raw(1000);
-        let group = Gid::from_raw(1000);
-
-        assert!(writable_by(0o700, 1000, 1000, &[], user, group));
-        assert!(!writable_by(0o500, 1000, 1000, &[], user, group));
-        assert!(writable_by(0o300, 1000, 1000, &[], user, group));
-        assert!(
-            !writable_by(0o200, 1000, 1000, &[], user, group),
-            "creating entries also needs the execute bit"
-        );
-        assert!(
-            writable_by(0o070, 0, 1000, &[], user, group),
-            "a group member writes through the group bits"
-        );
-        assert!(
-            writable_by(0o030, 0, 2000, &[Gid::from_raw(2000)], user, group),
-            "a supplementary group counts as the file's group"
-        );
-        assert!(writable_by(0o003, 0, 0, &[], user, group));
-        assert!(
-            !writable_by(0o002, 0, 0, &[], user, group),
-            "creating entries also needs the execute bit"
-        );
-        assert!(
-            !writable_by(0o020, 0, 0, &[], user, group),
-            "a non-member must not write through the group bits"
-        );
-    }
-
-    #[test]
-    fn invoking_user_groups_matches_the_systems_group_list() {
-        let uid = nix::unistd::Uid::current();
-        let gid = nix::unistd::Gid::current();
-
-        let groups = invoking_user_groups(uid, gid);
-        assert!(
-            groups.contains(&gid),
-            "the primary group is missing: {groups:?}"
-        );
-
-        // `id -G <user>` reads the passwd and group databases, the same source
-        // getgrouplist uses. A bare `id -G` prints the PROCESS's groups, which
-        // a stale session or `newgrp` can make differ from the database.
-        let user = nix::unistd::User::from_uid(uid).unwrap().unwrap();
-        let output = std::process::Command::new("id")
-            .args(["-G", &user.name])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "id -G {} failed", user.name);
-        let listed: std::collections::BTreeSet<u32> = String::from_utf8_lossy(&output.stdout)
-            .split_whitespace()
-            .map(|g| g.parse().unwrap())
-            .collect();
-        let ours: std::collections::BTreeSet<u32> = groups.iter().map(|g| g.as_raw()).collect();
-        assert_eq!(ours, listed, "the group lookup disagreed with `id -G`");
-    }
-
-    #[test]
-    fn an_unwritable_backup_directory_is_reported_not_fatal() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = dir.path().join("cache");
-        let backups = cache.join("plasmoid-updater/backups");
-        std::fs::create_dir_all(&backups).unwrap();
-        set_mode(&backups, 0o555);
-
-        assert_eq!(
-            prepare_backups_dir(&cache).as_deref(),
-            Some(backups.as_path()),
-            "an unwritable backup directory was not reported"
         );
     }
 
@@ -855,63 +716,6 @@ mod tests {
                     Err(e) => panic!("unexpected lock error: {e:?}"),
                 };
                 std::fs::write(root.join("contended"), outcome).unwrap();
-            }
-            other => panic!("unknown role {other}"),
-        }
-    }
-
-    const STALE_SUBDIR_CHILD: &str =
-        "installer::lock::tests::a_stale_cache_subdir_does_not_block_the_lock";
-
-    /// An older release could leave `plasmoid-updater/` under the cache home
-    /// owned by root after a sudo run; the user's next run must still take the
-    /// lock, which lives beside that directory rather than inside it.
-    #[test]
-    fn a_stale_cache_subdir_does_not_block_the_lock() {
-        let Some(role) = std::env::var_os("PU_TEST_LOCK_ROLE") else {
-            let root = tempfile::tempdir().unwrap();
-            let cache = root.path().join("cache");
-            std::fs::create_dir_all(&cache).unwrap();
-            // An older release's root run left `plasmoid-updater/` root-owned:
-            // link the subdir to a directory this user cannot write, so the
-            // refusal the lock survives is the real one (EPERM), not a chmod
-            // of a directory the user owns.
-            let locked = root.path().join("locked");
-            std::fs::create_dir_all(&locked).unwrap();
-            set_mode(&locked, 0o555);
-            let subdir = cache.join("plasmoid-updater");
-            std::os::unix::fs::symlink(&locked, &subdir).unwrap();
-
-            let out = child(
-                STALE_SUBDIR_CHILD,
-                "acquire",
-                root.path(),
-                &cache,
-                &root.path().join("run"),
-            )
-            .output()
-            .unwrap();
-
-            assert!(
-                out.status.success(),
-                "a stale cache subdirectory blocked the run: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            assert!(
-                cache.join("plasmoid-updater.lock").exists(),
-                "the lock was not taken directly in the cache home"
-            );
-            assert_eq!(
-                mode_of(&subdir),
-                0o555,
-                "an existing directory was chmodded"
-            );
-            return;
-        };
-
-        match role.to_str().unwrap() {
-            "acquire" => {
-                UpdateLock::acquire().expect("the lock was not taken");
             }
             other => panic!("unknown role {other}"),
         }

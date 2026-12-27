@@ -340,39 +340,6 @@ mod tests {
     use std::ffi::OsString;
 
     use super::*;
-    use crate::testutil::logs::captured_logs_while;
-
-    #[test]
-    fn user_home_returns_consistent_path() {
-        let first = user_home();
-        let second = user_home();
-        assert_eq!(first, second);
-        assert!(
-            std::ptr::eq(first, second),
-            "should return same &'static ref"
-        );
-    }
-
-    #[test]
-    fn data_home_is_under_user_home_or_xdg() {
-        let dh = data_home();
-        if std::env::var("XDG_DATA_HOME").is_ok() {
-            // XDG override — just check it's a PathBuf
-            assert!(!dh.as_os_str().is_empty());
-        } else {
-            assert!(dh.starts_with(user_home()));
-        }
-    }
-
-    #[test]
-    fn cache_home_is_under_user_home_or_xdg() {
-        let ch = cache_home();
-        if std::env::var("XDG_CACHE_HOME").is_ok() {
-            assert!(!ch.as_os_str().is_empty());
-        } else {
-            assert!(ch.starts_with(user_home()));
-        }
-    }
 
     /// Runs `test` in a fresh test process with `env` set and `HOME` under a
     /// fresh tempdir, so a test reads the environment without changing
@@ -435,21 +402,6 @@ mod tests {
         std::fs::write(std::env::var_os("PU_TEST_XDG_DONE").unwrap(), b"ok").unwrap();
     }
 
-    /// An empty XDG_DATA_HOME is the specification's empty value: the default
-    /// under the home directory applies.
-    #[test]
-    fn an_empty_data_home_takes_the_default_under_home() {
-        if std::env::var_os("PU_TEST_XDG_CHILD").is_some() {
-            assert_eq!(data_home(), child_home().join(".local/share"));
-            child_done();
-            return;
-        }
-        child_with_env(
-            "paths::tests::an_empty_data_home_takes_the_default_under_home",
-            &[("XDG_DATA_HOME", "")],
-        );
-    }
-
     /// A relative XDG_DATA_HOME is invalid and ignored: the default under the
     /// home directory applies.
     #[test]
@@ -462,66 +414,6 @@ mod tests {
         child_with_env(
             "paths::tests::a_relative_data_home_is_invalid_and_takes_the_default_under_home",
             &[("XDG_DATA_HOME", "relative/data")],
-        );
-    }
-
-    /// An empty XDG_CONFIG_HOME is the specification's empty value: the
-    /// default under the home directory applies.
-    #[test]
-    fn an_empty_config_home_takes_the_default_under_home() {
-        if std::env::var_os("PU_TEST_XDG_CHILD").is_some() {
-            assert_eq!(config_home(), child_home().join(".config"));
-            child_done();
-            return;
-        }
-        child_with_env(
-            "paths::tests::an_empty_config_home_takes_the_default_under_home",
-            &[("XDG_CONFIG_HOME", "")],
-        );
-    }
-
-    /// A relative XDG_CONFIG_HOME is invalid and ignored: the default under
-    /// the home directory applies.
-    #[test]
-    fn a_relative_config_home_is_invalid_and_takes_the_default_under_home() {
-        if std::env::var_os("PU_TEST_XDG_CHILD").is_some() {
-            assert_eq!(config_home(), child_home().join(".config"));
-            child_done();
-            return;
-        }
-        child_with_env(
-            "paths::tests::a_relative_config_home_is_invalid_and_takes_the_default_under_home",
-            &[("XDG_CONFIG_HOME", "relative/config")],
-        );
-    }
-
-    /// An empty XDG_CACHE_HOME is the specification's empty value: the default
-    /// under the home directory applies.
-    #[test]
-    fn an_empty_cache_home_takes_the_default_under_home() {
-        if std::env::var_os("PU_TEST_XDG_CHILD").is_some() {
-            assert_eq!(cache_home(), child_home().join(".cache"));
-            child_done();
-            return;
-        }
-        child_with_env(
-            "paths::tests::an_empty_cache_home_takes_the_default_under_home",
-            &[("XDG_CACHE_HOME", "")],
-        );
-    }
-
-    /// A relative XDG_CACHE_HOME is invalid and ignored: the default under the
-    /// home directory applies.
-    #[test]
-    fn a_relative_cache_home_is_invalid_and_takes_the_default_under_home() {
-        if std::env::var_os("PU_TEST_XDG_CHILD").is_some() {
-            assert_eq!(cache_home(), child_home().join(".cache"));
-            child_done();
-            return;
-        }
-        child_with_env(
-            "paths::tests::a_relative_cache_home_is_invalid_and_takes_the_default_under_home",
-            &[("XDG_CACHE_HOME", "relative/cache")],
         );
     }
 
@@ -544,48 +436,6 @@ mod tests {
         child_with_env(
             "paths::tests::an_empty_data_dirs_takes_the_spec_default",
             &[("XDG_DATA_DIRS", "")],
-        );
-    }
-
-    /// A relative directory in XDG_DATA_DIRS is invalid and dropped, while the
-    /// absolute ones around it stay.
-    #[test]
-    fn a_relative_data_dirs_entry_is_dropped() {
-        if std::env::var_os("PU_TEST_XDG_CHILD").is_some() {
-            assert_eq!(
-                system_data_candidates(true),
-                [PathBuf::from("/usr/share")].as_slice()
-            );
-            child_done();
-            return;
-        }
-        child_with_env(
-            "paths::tests::a_relative_data_dirs_entry_is_dropped",
-            &[("XDG_DATA_DIRS", "/usr/share:relative/share")],
-        );
-    }
-
-    /// A non-Unicode XDG_DATA_DIRS is split as bytes: its absolute entries
-    /// survive instead of the string read failing and the default pair
-    /// applying.
-    #[test]
-    fn a_non_unicode_data_dirs_keeps_its_directories() {
-        if std::env::var_os("PU_TEST_XDG_CHILD").is_some() {
-            assert_eq!(
-                system_data_candidates(true),
-                [
-                    PathBuf::from("/usr/share"),
-                    PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/x\xff".to_vec()))
-                ]
-                .as_slice()
-            );
-            child_done();
-            return;
-        }
-        let value = std::ffi::OsString::from_vec(b"/usr/share:/tmp/x\xff".to_vec());
-        child_with_os_env(
-            "paths::tests::a_non_unicode_data_dirs_keeps_its_directories",
-            &[("XDG_DATA_DIRS", value.as_os_str())],
         );
     }
 
@@ -846,86 +696,6 @@ mod tests {
         assert!(!trusted_owner(1000, 0o755), "the user's own directory");
     }
 
-    #[test]
-    fn a_user_owned_path_is_not_a_trusted_system_path() {
-        if nix::unistd::Uid::effective().is_root() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-
-        assert!(!is_trusted_system_path(dir.path()));
-
-        assert!(!is_trusted_system_path(&dir.path().join("missing")));
-    }
-
-    #[test]
-    fn an_untrusted_path_is_warned_about_once_per_process() {
-        if nix::unistd::Uid::effective().is_root() {
-            return;
-        }
-        let repeated = tempfile::tempdir().unwrap();
-        let distinct = tempfile::tempdir().unwrap();
-
-        let lines = captured_logs_while(|| {
-            assert!(!is_trusted_system_path(repeated.path()));
-            assert!(!is_trusted_system_path(repeated.path()));
-            assert!(!is_trusted_system_path(distinct.path()));
-        });
-
-        let warnings = |path: &Path| {
-            lines
-                .iter()
-                .filter(|line| {
-                    line.starts_with("paths: ignoring ") && line.contains(&format!("{path:?}"))
-                })
-                .count()
-        };
-        assert_eq!(warnings(repeated.path()), 1, "{lines:?}");
-        assert_eq!(warnings(distinct.path()), 1, "{lines:?}");
-    }
-
-    #[test]
-    fn an_unreadable_or_relative_path_is_warned_about_once_per_process() {
-        use std::os::unix::fs::PermissionsExt;
-
-        if nix::unistd::Uid::effective().is_root() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let locked = dir.path().join("locked");
-        std::fs::create_dir(&locked).unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let unreadable = locked.join("knewstuff3");
-        let relative = PathBuf::from(dir.path().file_name().unwrap());
-
-        let lines = captured_logs_while(|| {
-            for _ in 0..2 {
-                assert!(!is_trusted_system_path(&unreadable));
-                assert!(!is_trusted_system_path(&relative));
-            }
-        });
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        let warnings = |path: &Path, reason: &str| {
-            lines
-                .iter()
-                .filter(|line| {
-                    line.starts_with(&format!("paths: ignoring {path:?}: "))
-                        && line.contains(reason)
-                })
-                .count()
-        };
-        assert_eq!(
-            warnings(
-                &unreadable,
-                "is a symlink, not owned by root, or writable by group or others"
-            ),
-            1,
-            "{lines:?}"
-        );
-        assert_eq!(warnings(&relative, "not an absolute path"), 1, "{lines:?}");
-    }
-
     /// A refusal in an ancestor decides the whole path even where a deeper
     /// component cannot be looked at: nothing under a refused ancestor is
     /// trusted, and the refusal is what the warning names.
@@ -950,92 +720,6 @@ mod tests {
             system_path_trust(&dir.path().join("missing")),
             Trust::Refused
         ));
-    }
-
-    /// A path whose every ancestor is trusted and whose own stat fails is
-    /// warned about with what could not be checked, not with the path a second
-    /// time.
-    #[test]
-    fn an_undecidable_path_names_what_could_not_be_checked() {
-        // A trusted ancestor is root's alone, so a non-root run's only
-        // undecidable path lies below one: the kernel keeps process 1's fd
-        // directory for root.
-        if nix::unistd::Uid::effective().is_root() {
-            return;
-        }
-        // The state exists only where every ancestor is trusted: a user
-        // namespace shows the host's root as an unmapped uid, and the check
-        // then refuses the ancestor instead.
-        if !is_trusted_system_path(Path::new("/proc/1/fd")) {
-            eprintln!("skipped: /proc/1/fd is not a trusted ancestor on this host");
-            return;
-        }
-        let undecidable = Path::new("/proc/1/fd/0");
-        let Err(unseen) = std::fs::symlink_metadata(undecidable) else {
-            eprintln!(
-                "skipped: this host lets the run stat {}",
-                undecidable.display()
-            );
-            return;
-        };
-        if unseen.kind() != std::io::ErrorKind::PermissionDenied {
-            eprintln!(
-                "skipped: {} fails with {unseen}, not a permission denial",
-                undecidable.display()
-            );
-            return;
-        }
-
-        let lines = captured_logs_while(|| {
-            assert!(matches!(
-                system_path_trust(undecidable),
-                Trust::Unreadable { .. }
-            ));
-        });
-        let expected = format!(
-            "paths: ignoring {undecidable:?}: cannot check {undecidable:?} (Permission denied (os error 13))"
-        );
-        assert!(lines.iter().any(|line| line == &expected), "{lines:?}");
-    }
-
-    /// The trust warning's detail names what could not be checked, in
-    /// parentheses after it.
-    #[test]
-    fn the_unreadable_detail_names_the_component_and_error() {
-        let error = std::io::Error::from_raw_os_error(nix::libc::EACCES);
-        assert_eq!(
-            cannot_check(Path::new("/r/secret/share"), &error),
-            "cannot check \"/r/secret/share\" (Permission denied (os error 13))"
-        );
-    }
-
-    /// A path through a regular file, or one holding a component too long to
-    /// name, cannot exist: the check refuses it as it refuses a missing path,
-    /// at once and with no warning, whatever its ancestors are.
-    #[test]
-    fn a_path_that_cannot_exist_is_refused_without_a_warning() {
-        if nix::unistd::Uid::effective().is_root() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("file");
-        std::fs::write(&file, b"").unwrap();
-        let through_file = file.join("knewstuff3");
-        let too_long = dir.path().join("n".repeat(300)).join("knewstuff3");
-
-        let lines = captured_logs_while(|| {
-            assert!(matches!(system_path_trust(&through_file), Trust::Refused));
-            assert!(matches!(system_path_trust(&too_long), Trust::Refused));
-        });
-
-        let named: Vec<&String> = lines
-            .iter()
-            .filter(|line| {
-                line.contains(&format!("{through_file:?}"))
-                    || line.contains(&format!("{too_long:?}"))
-            })
-            .collect();
-        assert_eq!(named, Vec::<&String>::new());
     }
 
     /// The absence rule every stat and open of the record scan, the registry

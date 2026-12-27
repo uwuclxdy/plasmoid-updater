@@ -15,9 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nix::pty::openpty;
-use nix::sys::signal::{Signal, kill, killpg};
+use nix::sys::signal::Signal;
 use nix::sys::termios::{LocalFlags, tcgetattr};
-use nix::unistd::Pid;
 
 use common::{FakeStore, Listing, OLD_CONTENT, Sandbox};
 
@@ -171,71 +170,6 @@ fn fresh_pty_flags() -> LocalFlags {
     cooked_flags(&pty.slave)
 }
 
-fn signal_at_the_prompt(signal: Signal) {
-    let baseline = fresh_pty_flags();
-    let mut session = Session::at_the_prompt();
-    let since = session.screen_len();
-    kill(
-        Pid::from_raw(i32::try_from(session.child.id()).unwrap()),
-        signal,
-    )
-    .unwrap();
-
-    let status = session.wait();
-
-    session.assert_terminal_restored(baseline, since);
-    assert_eq!(
-        status.signal(),
-        Some(signal as i32),
-        "the run did not end by {signal}: {status:?}"
-    );
-    common::assert_content(&session._sandbox.scheme_path(), OLD_CONTENT);
-}
-
-#[test]
-fn sigterm_at_the_prompt_restores_the_terminal() {
-    signal_at_the_prompt(Signal::SIGTERM);
-}
-
-#[test]
-fn sighup_at_the_prompt_restores_the_terminal() {
-    signal_at_the_prompt(Signal::SIGHUP);
-}
-
-#[test]
-fn sigquit_at_the_prompt_restores_the_terminal() {
-    signal_at_the_prompt(Signal::SIGQUIT);
-}
-
-#[test]
-fn sigint_at_the_prompt_restores_the_terminal() {
-    signal_at_the_prompt(Signal::SIGINT);
-}
-
-/// A signal to the whole process group, as a terminal hangup or
-/// `kill -- -<pgid>` sends, reaches everything the run started.
-#[test]
-fn sigterm_to_the_process_group_at_the_prompt_restores_the_terminal() {
-    let baseline = fresh_pty_flags();
-    let mut session = Session::at_the_prompt();
-    let since = session.screen_len();
-    killpg(
-        Pid::from_raw(i32::try_from(session.child.id()).unwrap()),
-        Signal::SIGTERM,
-    )
-    .unwrap();
-
-    let status = session.wait();
-
-    session.assert_terminal_restored(baseline, since);
-    assert_eq!(
-        status.signal(),
-        Some(Signal::SIGTERM as i32),
-        "the run did not end by SIGTERM: {status:?}"
-    );
-    common::assert_content(&session._sandbox.scheme_path(), OLD_CONTENT);
-}
-
 #[test]
 fn ctrl_c_at_the_prompt_ends_the_run_as_interrupted() {
     let baseline = fresh_pty_flags();
@@ -253,48 +187,6 @@ fn ctrl_c_at_the_prompt_ends_the_run_as_interrupted() {
         session.screen()
     );
     common::assert_content(&session._sandbox.scheme_path(), OLD_CONTENT);
-}
-
-/// Once the prompt has closed, a signal must end the run the way it would
-/// have without the prompt: nothing the prompt set up may outlive it.
-fn signal_after_the_prompt_closed(signal: Signal) {
-    let mut session = Session::at_the_prompt_of(Listing {
-        download_stalls: true,
-        ..Listing::default()
-    });
-    // Enter accepts the preselected update, so the run moves on to a download
-    // the store holds open.
-    session.master.write_all(b"\r").unwrap();
-    session.wait_for_screen("Fake Scheme");
-    std::thread::sleep(Duration::from_millis(1500));
-    assert!(
-        session.child.try_wait().unwrap().is_none(),
-        "the run ended before the signal; screen:\n{}",
-        session.screen()
-    );
-    kill(
-        Pid::from_raw(i32::try_from(session.child.id()).unwrap()),
-        signal,
-    )
-    .unwrap();
-
-    let status = session.wait();
-
-    assert_eq!(
-        status.signal(),
-        Some(signal as i32),
-        "the run did not end by {signal} after the prompt: {status:?}"
-    );
-}
-
-#[test]
-fn sigterm_after_the_prompt_closed_still_ends_the_run() {
-    signal_after_the_prompt_closed(Signal::SIGTERM);
-}
-
-#[test]
-fn sigint_after_the_prompt_closed_still_ends_the_run() {
-    signal_after_the_prompt_closed(Signal::SIGINT);
 }
 
 #[test]

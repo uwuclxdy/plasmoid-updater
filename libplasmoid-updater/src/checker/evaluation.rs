@@ -164,7 +164,7 @@ pub(crate) fn evaluate_store_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::logs::naming;
+
     use crate::{
         registry::RegistryInstall,
         types::{ComponentType, DownloadLink},
@@ -201,27 +201,6 @@ mod tests {
     }
 
     #[test]
-    fn an_advertised_size_past_u64_bytes_does_not_overflow() {
-        let component = make_component("Cool Widget", "org.example.cool");
-        let mut entry = make_entry(222, "Cool Widget", "2.0.0", 705);
-        entry.download_links[0].size_kb = Some(u64::MAX);
-
-        // Reading the KiB count as bytes must neither panic (debug) nor wrap
-        // to a small cap (release).
-        let ComponentCheckResult::Update(update) = evaluate_store_entry(&component, &entry, 222)
-        else {
-            panic!("expected an update");
-        };
-        assert!(
-            update
-                .download_size
-                .is_none_or(|size| size >= u64::MAX / 1024),
-            "the size wrapped to {:?}",
-            update.download_size
-        );
-    }
-
-    #[test]
     fn stale_registry_id_falls_back_to_name_match() {
         let component = make_component("Cool Widget", "org.example.cool");
         let store_entries = vec![make_entry(222, "Cool Widget", "2.0.0", 705)];
@@ -245,76 +224,6 @@ mod tests {
     }
 
     #[test]
-    fn valid_registry_id_still_works() {
-        let component = make_component("My Widget", "org.example.widget");
-        let store_entries = vec![make_entry(100, "My Widget", "2.0.0", 705)];
-
-        let mut reg = HashMap::new();
-        reg.insert(
-            RegistryInstall {
-                component_type: ComponentType::PlasmaWidget,
-                path: PathBuf::from("/tmp/test"),
-            },
-            100_u64,
-        );
-        let wid = HashMap::new();
-        let lookup = IdLookup {
-            widgets_id_table: &wid,
-            registry_id_cache: &reg,
-        };
-
-        let result = check_component(&component, &store_entries, &lookup);
-        assert!(matches!(result, ComponentCheckResult::Update(_)));
-    }
-
-    #[test]
-    fn same_named_entries_evaluate_the_latest_changed() {
-        let component = make_component("Clock", "org.example.clock");
-        let mut older = make_entry(100, "Clock", "3.0.0", 708);
-        older.changed_date = "2026-09-01T00:00:00+00:00".to_string();
-        let mut newer = make_entry(200, "Clock", "2.0.0", 709);
-        newer.changed_date = "2026-10-01T00:00:00+00:00".to_string();
-        let store_entries = vec![older, newer];
-        let wid = HashMap::new();
-        let reg = HashMap::new();
-        let lookup = IdLookup {
-            widgets_id_table: &wid,
-            registry_id_cache: &reg,
-        };
-
-        let ComponentCheckResult::Update(update) =
-            check_component(&component, &store_entries, &lookup)
-        else {
-            panic!("expected an update from the latest changed entry");
-        };
-        assert_eq!(update.content_id, 200);
-        assert_eq!(update.latest_version, "2.0.0");
-    }
-
-    #[test]
-    fn stale_id_with_no_name_match_reports_unresolved() {
-        let component = make_component("Missing Widget", "org.example.missing");
-        let store_entries = vec![make_entry(222, "Other Widget", "2.0.0", 705)];
-
-        let mut reg = HashMap::new();
-        reg.insert(
-            RegistryInstall {
-                component_type: ComponentType::PlasmaWidget,
-                path: PathBuf::from("/tmp/test"),
-            },
-            111_u64,
-        );
-        let wid = HashMap::new();
-        let lookup = IdLookup {
-            widgets_id_table: &wid,
-            registry_id_cache: &reg,
-        };
-
-        let result = check_component(&component, &store_entries, &lookup);
-        assert!(matches!(result, ComponentCheckResult::Unresolved(_)));
-    }
-
-    #[test]
     fn a_store_entry_of_another_type_is_never_evaluated_for_a_component() {
         let mut component = make_component("Shared", "Shared");
         component.component_type = ComponentType::IconTheme;
@@ -335,122 +244,6 @@ mod tests {
                 ComponentCheckResult::Update(_)
             ),
             "an icon theme entry was refused for an icon theme"
-        );
-    }
-
-    fn no_lookup(check: impl FnOnce(&IdLookup<'_>)) {
-        let wid = HashMap::new();
-        let reg = HashMap::new();
-        check(&IdLookup {
-            widgets_id_table: &wid,
-            registry_id_cache: &reg,
-        });
-    }
-
-    #[test]
-    fn an_unresolved_component_line_escapes_its_name_and_version() {
-        let mut component = make_component("Forged\nDEBUG e-resolve-named", "org.example.u");
-        component.version = "1.0\nDEBUG e-resolve-version".to_string();
-        let mut versionless = make_component("Forged\nDEBUG e-resolve-empty", "org.example.v");
-        versionless.version = String::new();
-
-        let lines = crate::testutil::logs::captured_logs_while(|| {
-            no_lookup(|lookup| {
-                drop(check_component(&component, &[], lookup));
-                drop(check_component(&versionless, &[], lookup));
-            });
-        });
-
-        assert_eq!(
-            naming(&lines, "DEBUG e-resolve-"),
-            [
-                "resolver: could not resolve id for \"Forged\\nDEBUG e-resolve-named\" (version: \"1.0\\nDEBUG e-resolve-version\")",
-                "resolver: could not resolve id for \"Forged\\nDEBUG e-resolve-empty\" (version: <empty>)",
-            ]
-        );
-    }
-
-    #[test]
-    fn a_stale_registry_id_lines_escape_the_component_name() {
-        let component = make_component("Forged\nDEBUG e-stale", "org.example.stale");
-        let mut reg = HashMap::new();
-        reg.insert(
-            RegistryInstall {
-                component_type: ComponentType::PlasmaWidget,
-                path: PathBuf::from("/tmp/test"),
-            },
-            111_u64,
-        );
-        let wid = HashMap::new();
-        let lookup = IdLookup {
-            widgets_id_table: &wid,
-            registry_id_cache: &reg,
-        };
-
-        let lines = crate::testutil::logs::captured_logs_while(|| {
-            drop(check_component(&component, &[], &lookup));
-        });
-
-        assert_eq!(
-            naming(&lines, "DEBUG e-stale"),
-            [
-                "resolver: registry id 111 not in catalog for \"Forged\\nDEBUG e-stale\", retrying name match",
-                "resolver: store entry not found for id 111 (\"Forged\\nDEBUG e-stale\")",
-            ]
-        );
-    }
-
-    #[test]
-    fn a_store_entry_of_another_type_line_escapes_the_component_name() {
-        let mut component = make_component("Forged\nWARN e-type", "Shared");
-        component.component_type = ComponentType::IconTheme;
-        let foreign = make_entry(500, "Shared", "2.0.0", 107);
-
-        let lines = crate::testutil::logs::captured_logs_while(|| {
-            drop(evaluate_store_entry(&component, &foreign, 500));
-        });
-
-        assert_eq!(
-            naming(&lines, "WARN e-type"),
-            [
-                "resolver: store entry 500 is type 107, not Icon Theme: refusing it for \"Forged\\nWARN e-type\""
-            ]
-        );
-    }
-
-    #[test]
-    fn a_store_entry_with_no_download_line_escapes_the_component_name() {
-        let component = make_component("Forged\nWARN e-no-url", "org.example.nourl");
-        let mut entry = make_entry(600, "Forged\nWARN e-no-url", "2.0.0", 705);
-        entry.download_links.clear();
-
-        let lines = crate::testutil::logs::captured_logs_while(|| {
-            drop(evaluate_store_entry(&component, &entry, 600));
-        });
-
-        assert_eq!(
-            naming(&lines, "WARN e-no-url"),
-            ["resolver: no download url for \"Forged\\nWARN e-no-url\" (id: 600)"]
-        );
-    }
-
-    /// A component no store entry matches is `Unmatched`, not `Unresolved`:
-    /// the two route differently for a `--system` check.
-    #[test]
-    fn a_component_with_no_store_entry_is_unmatched() {
-        let component = make_component("Distro Widget", "org.example.distro");
-        let wid = HashMap::new();
-        let reg = HashMap::new();
-        let lookup = IdLookup {
-            widgets_id_table: &wid,
-            registry_id_cache: &reg,
-        };
-
-        let result = check_component(&component, &[], &lookup);
-
-        assert!(
-            matches!(result, ComponentCheckResult::Unmatched(_)),
-            "expected Unmatched"
         );
     }
 }

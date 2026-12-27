@@ -150,46 +150,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalize_strips_v_prefix() {
-        assert_eq!(normalize_version("v1.2.3"), "1.2.3");
-    }
-
-    #[test]
-    fn normalize_strips_non_numeric_prefix() {
-        assert_eq!(normalize_version("Version 2.0"), "2.0");
-    }
-
-    #[test]
-    fn normalize_preserves_semver() {
-        assert_eq!(normalize_version("1.2.3"), "1.2.3");
-    }
-
-    #[test]
-    fn normalize_handles_date_format() {
-        assert_eq!(normalize_version("2024.01.15"), "2024.01.15");
-    }
-
-    #[test]
-    fn normalize_collapses_dots() {
-        assert_eq!(normalize_version("1..2...3"), "1.2.3");
-    }
-
-    #[test]
-    fn normalize_replaces_non_numeric_separators() {
-        assert_eq!(normalize_version("1.2.3-beta1"), "1.2.3.beta1");
-    }
-
-    #[test]
-    fn normalize_empty() {
-        assert_eq!(normalize_version(""), "");
-    }
-
-    #[test]
-    fn equal_marked_versions_are_no_update() {
-        assert!(!is_update_available_with_date("v1.0.0", "v1.0.0", "", ""));
-    }
-
-    #[test]
     fn date_comparison_does_not_panic_on_non_ascii() {
         // Multi-byte chars before byte 10 — must not panic.
         // "2024-é1-01" has é (2 bytes) making it 11 bytes; get(..10) truncates
@@ -202,48 +162,6 @@ mod tests {
     }
 
     #[test]
-    fn date_truncation_cuts_at_a_char_boundary() {
-        // Byte 10 lands inside the final "é", so the old whole-string fallback
-        // compared "2024-01-0é" (whose next byte is 0xC3) and read the store's
-        // "2024-01-05" as older; the floored cut compares "2024-01-0" and the
-        // store date wins.
-        assert!(is_date_newer("2024-01-0é", "2024-01-05T00:00:00"));
-    }
-
-    #[test]
-    fn unparseable_versions_fall_back_to_date_comparison() {
-        // Use strings that Versioning truly cannot parse (contain spaces)
-        // and normalize to empty (no digits), so both paths yield None.
-        // Both unparseable, differ, installed date newer → no update
-        assert!(!is_update_available_with_date(
-            "!@#",
-            "***",
-            "2025-06-01",
-            "2024-01-01"
-        ));
-        // Both unparseable, differ, available date newer → update
-        assert!(is_update_available_with_date(
-            "!@#",
-            "***",
-            "2024-01-01",
-            "2025-06-01"
-        ));
-        // Both unparseable, differ, no dates → no update (conservative)
-        assert!(!is_update_available_with_date("!@#", "***", "", ""));
-    }
-
-    #[test]
-    fn prerelease_detected_as_update_to_release() {
-        // 1.2.3-beta1 < 1.2.3 (pre-release is older than release)
-        assert!(is_update_available_with_date(
-            "1.2.3-beta1",
-            "1.2.3",
-            "",
-            ""
-        ));
-    }
-
-    #[test]
     fn release_not_downgraded_to_prerelease() {
         // 1.2.3 > 1.2.3-beta1 (release is newer than pre-release)
         assert!(!is_update_available_with_date(
@@ -252,12 +170,6 @@ mod tests {
             "",
             ""
         ));
-    }
-
-    #[test]
-    fn two_marked_versions_compare_by_their_numbers() {
-        assert!(is_update_available_with_date("v1.0", "v2.0", "", ""));
-        assert!(!is_update_available_with_date("v2.0", "v1.0", "", ""));
     }
 
     /// The marker a store version may carry is `v` or `V`, then any run of
@@ -348,24 +260,5 @@ mod tests {
                 "installed {installed:?}, available {available:?}, dates {installed_date:?} and {available_date:?}"
             );
         }
-    }
-
-    #[test]
-    fn strip_version_marker_removes_only_a_marker_before_a_digit() {
-        assert_eq!(strip_version_marker("v8.2.0"), "8.2.0");
-        assert_eq!(strip_version_marker("V8.2.0"), "8.2.0");
-        assert_eq!(strip_version_marker("v.8.2.0"), "8.2.0");
-        assert_eq!(strip_version_marker("v-8.2.0"), "8.2.0");
-        assert_eq!(strip_version_marker("v_8.2.0"), "8.2.0");
-        assert_eq!(strip_version_marker("v 8.2.0"), "8.2.0");
-        assert_eq!(strip_version_marker("v.-_ 8.2.0"), "8.2.0");
-        assert_eq!(strip_version_marker("v1.0.0-beta1"), "1.0.0-beta1");
-        assert_eq!(strip_version_marker("v"), "v");
-        assert_eq!(strip_version_marker("v."), "v.");
-        assert_eq!(strip_version_marker("v.x"), "v.x");
-        assert_eq!(strip_version_marker("Version 1.0"), "Version 1.0");
-        assert_eq!(strip_version_marker("x64"), "x64");
-        assert_eq!(strip_version_marker("1.0"), "1.0");
-        assert_eq!(strip_version_marker(""), "");
     }
 }

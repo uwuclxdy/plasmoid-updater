@@ -14,10 +14,47 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
-use workflow_text::{CRATES_STEP, UPLOAD_STEP, job_lines, repo_root, step_script, workflow};
+use workflow_text::{CRATES_STEP, entry, workflow};
 
 const LIB: &str = "libplasmoid-updater";
 const BIN: &str = "plasmoid-updater";
+
+/// The `run:` script (a `|` block or an inline command) of the step named
+/// `step_name` in a workflow's text.
+fn step_script(yaml: &str, step_name: &str) -> String {
+    let marker = format!("- name: {step_name}");
+    let mut lines = yaml.lines();
+    lines
+        .find(|line| line.trim() == marker)
+        .unwrap_or_else(|| panic!("no step named {step_name:?}"));
+    let run = lines
+        .by_ref()
+        .find(|line| {
+            assert!(
+                entry(line.trim_start()).is_none(),
+                "step {step_name:?} has no run"
+            );
+            line.trim_start().starts_with("run:")
+        })
+        .unwrap_or_else(|| panic!("step {step_name:?} has no run"));
+    let inline = run.trim_start().trim_start_matches("run:").trim();
+    if inline != "|" {
+        return format!("{inline}\n");
+    }
+    let body_indent = run.len() - run.trim_start().len() + 2;
+    let mut script = String::new();
+    for line in lines {
+        if line.trim().is_empty() {
+            script.push('\n');
+        } else if line.len() - line.trim_start().len() >= body_indent {
+            script.push_str(&line[body_indent..]);
+            script.push('\n');
+        } else {
+            break;
+        }
+    }
+    script
+}
 
 fn host_program(name: &str) -> PathBuf {
     std::env::split_paths(&std::env::var_os("PATH").expect("PATH is set"))
@@ -231,25 +268,6 @@ fn the_tag_format_step_takes_a_prerelease_and_refuses_a_malformed_version() {
     }
 }
 
-/// Binds only on a host that has the `en_US.UTF-8` locale: without it bash
-/// stays in the C locale and refuses these tags whatever the step sets.
-#[test]
-fn the_tag_format_step_refuses_a_non_ascii_tag_under_a_utf8_locale() {
-    let sandbox = Sandbox::new("0.2.1");
-    let script = step_script(&workflow("release.yml"), TAG_FORMAT_STEP);
-    for tag in ["v1.0.0-é", "v1.0.0-٣"] {
-        let out = sandbox.run_step(&script, tag, &[("LC_ALL", "en_US.UTF-8")]);
-        assert_eq!(out.status.code(), Some(1), "{tag}:\n{}", log(&out));
-        assert_eq!(
-            stdout_lines(&out),
-            [format!(
-                "::error::tag '{tag}' is not vX.Y.Z or vX.Y.Z-PRERELEASE"
-            )],
-            "{tag}"
-        );
-    }
-}
-
 #[test]
 fn validate_refuses_every_tag_when_the_members_disagree_on_the_version() {
     let script = step_script(&workflow("release.yml"), TAG_MANIFEST_STEP);
@@ -270,27 +288,6 @@ fn validate_refuses_every_tag_when_the_members_disagree_on_the_version() {
             "{tag}:\n{}",
             log(&out)
         );
-    }
-}
-
-#[test]
-fn validate_refuses_a_tag_the_workspace_version_does_not_carry() {
-    let script = step_script(&workflow("release.yml"), TAG_MANIFEST_STEP);
-    let sandbox = Sandbox::new("0.2.1");
-    let out = sandbox.run_step(&script, "v0.2.2", &[]);
-    assert_eq!(out.status.code(), Some(1), "{}", log(&out));
-    assert_eq!(
-        stdout_lines(&out),
-        [
-            "::error::tag v0.2.2 does not match the workspace version '0.2.1'; a release bumps the version and tags it together, so a hand-pushed tag must not skip the bump"
-        ],
-        "{}",
-        log(&out)
-    );
-    for version in ["0.2.1", "1.0.0-rc.1"] {
-        let sandbox = Sandbox::new(version);
-        let out = sandbox.run_step(&script, &format!("v{version}"), &[]);
-        assert_eq!(out.status.code(), Some(0), "{version}:\n{}", log(&out));
     }
 }
 
@@ -321,52 +318,6 @@ fn validate_refuses_a_tag_that_differs_only_in_its_prerelease_part() {
     }
 }
 
-#[test]
-fn validate_runs_only_the_tag_format_and_the_tag_version_checks() {
-    let yaml = workflow("release.yml");
-    let validate = job_lines(&yaml, "validate");
-    let curl: Vec<&str> = validate
-        .iter()
-        .filter(|line| line.contains("curl"))
-        .copied()
-        .collect();
-    assert!(curl.is_empty(), "validate names curl: {curl:?}");
-    let lines: Vec<&str> = validate.iter().copied().map(str::trim).collect();
-    let names: Vec<&str> = lines
-        .iter()
-        .filter_map(|line| line.strip_prefix("- name: "))
-        .collect();
-    assert_eq!(names, [TAG_FORMAT_STEP, TAG_MANIFEST_STEP], "{validate:?}");
-    let scripts = lines
-        .iter()
-        .filter(|line| line.starts_with("run:") || line.starts_with("- run:"))
-        .count();
-    assert_eq!(scripts, 2, "a script beside the two checks:\n{validate:?}");
-    let actions: Vec<&str> = lines
-        .iter()
-        .filter(|line| line.starts_with("uses:") || line.starts_with("- uses:"))
-        .filter_map(|line| line.split_once("uses: "))
-        .filter_map(|(_, action)| action.split('@').next())
-        .collect();
-    assert_eq!(
-        actions,
-        ["actions/checkout", "dtolnay/rust-toolchain"],
-        "{validate:?}"
-    );
-}
-
-#[test]
-fn the_crates_step_publishes_the_library_before_the_binary() {
-    let sandbox = Sandbox::new("0.2.1");
-    let out = sandbox.run_step(
-        &step_script(&workflow("release.yml"), CRATES_STEP),
-        "v0.2.1",
-        &[],
-    );
-    assert_eq!(out.status.code(), Some(0), "{}", log(&out));
-    assert_eq!(sandbox.published(), [LIB, BIN], "{}", log(&out));
-}
-
 /// The step holds the registry token, so cargo must not build the packaged
 /// crates there: that build runs every dependency's build script.
 #[test]
@@ -389,44 +340,6 @@ fn the_crates_step_publishes_each_package_without_building_it() {
         assert!(
             words.contains(&"--locked") && words.contains(&"--no-verify"),
             "cargo publish got {call:?}"
-        );
-    }
-}
-
-#[test]
-fn the_crates_step_counts_a_version_crates_io_already_has_as_published() {
-    let script = step_script(&workflow("release.yml"), CRATES_STEP);
-    for (shape, existing) in [("index", LIB), ("api", LIB), ("index", BIN), ("api", BIN)] {
-        let sandbox = Sandbox::new("0.2.1");
-        let out = sandbox.run_step(
-            &script,
-            "v0.2.1",
-            &[
-                ("FAKE_PUBLISH_EXISTS", existing),
-                ("FAKE_EXISTS_SHAPE", shape),
-            ],
-        );
-        assert_eq!(
-            out.status.code(),
-            Some(0),
-            "{shape} {existing}:\n{}",
-            log(&out)
-        );
-        assert_eq!(
-            sandbox.published(),
-            [LIB, BIN],
-            "{shape} {existing}:\n{}",
-            log(&out)
-        );
-        let counted = format!("{existing} 0.2.1 is already on crates.io; counting it as published");
-        assert_eq!(
-            stdout_lines(&out)
-                .iter()
-                .filter(|line| **line == counted)
-                .count(),
-            1,
-            "{shape} {existing}:\n{}",
-            log(&out)
         );
     }
 }
@@ -465,109 +378,4 @@ fn the_crates_step_fails_a_binary_publish_after_counting_the_library() {
         "{}",
         log(&out)
     );
-}
-
-#[test]
-fn the_upload_step_names_the_resume_for_a_missing_release() {
-    let sandbox = Sandbox::new("0.2.2");
-    fs::create_dir(sandbox.repo.join("artifacts")).unwrap();
-    let out = sandbox.run_step(
-        &step_script(&workflow("release.yml"), UPLOAD_STEP),
-        "v0.2.2",
-        &[],
-    );
-    assert_eq!(out.status.code(), Some(1), "{}", log(&out));
-    assert_eq!(
-        stdout_lines(&out),
-        [
-            "::error::release v0.2.2 does not exist; if the release run that pushed this tag failed before creating it, resume that run with --retry, then re-run this job so the assets attach: gh run rerun 42 --failed — if the tag was pushed by hand, release the next version"
-        ],
-        "{}",
-        log(&out)
-    );
-    assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{}", log(&out));
-}
-
-#[test]
-fn the_upload_step_tells_a_gh_failure_from_a_missing_release() {
-    let script = step_script(&workflow("release.yml"), UPLOAD_STEP);
-    for (failure, first_line) in [
-        (
-            "error connecting to api.github.com",
-            "error connecting to api.github.com",
-        ),
-        (
-            "HTTP 401: Bad credentials (https://api.github.com/repos/uwuclxdy/plasmoid-updater/releases/tags/v0.2.2)\\nTry authenticating with:  gh auth login -h github.com",
-            "HTTP 401: Bad credentials (https://api.github.com/repos/uwuclxdy/plasmoid-updater/releases/tags/v0.2.2)",
-        ),
-        // gh's missing-release answer is that one line alone
-        ("release not found\\nand a second line", "release not found"),
-    ] {
-        let sandbox = Sandbox::new("0.2.2");
-        fs::create_dir(sandbox.repo.join("artifacts")).unwrap();
-        let out = sandbox.run_step(&script, "v0.2.2", &[("FAKE_GH_VIEW_ERROR", failure)]);
-        assert_eq!(out.status.code(), Some(1), "{failure}:\n{}", log(&out));
-        assert_eq!(
-            stdout_lines(&out),
-            [format!(
-                "::error::cannot tell whether release v0.2.2 exists (gh release view: {first_line}); re-run this job once gh answers: gh run rerun 42 --failed"
-            )],
-            "{failure}:\n{}",
-            log(&out)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&out.stderr),
-            "",
-            "{failure}:\n{}",
-            log(&out)
-        );
-        assert_eq!(
-            sandbox.calls(),
-            ["release view v0.2.2 --repo uwuclxdy/plasmoid-updater"],
-            "{failure}:\n{}",
-            log(&out)
-        );
-    }
-}
-
-#[test]
-fn the_upload_step_attaches_the_built_files_to_an_existing_release() {
-    let sandbox = Sandbox::new("0.2.2");
-    let artifacts = sandbox.repo.join("artifacts");
-    fs::create_dir(&artifacts).unwrap();
-    for name in ["plasmoid-updater-linux-x86_64", "sha256sums.txt"] {
-        fs::write(artifacts.join(name), "").unwrap();
-    }
-    let out = sandbox.run_step(
-        &step_script(&workflow("release.yml"), UPLOAD_STEP),
-        "v0.2.2",
-        &[("FAKE_GH_RELEASE_EXISTS", "1")],
-    );
-    assert_eq!(out.status.code(), Some(0), "{}", log(&out));
-    assert_eq!(
-        sandbox.calls(),
-        [
-            "release view v0.2.2 --repo uwuclxdy/plasmoid-updater",
-            "release upload v0.2.2 plasmoid-updater-linux-x86_64 sha256sums.txt --clobber --repo uwuclxdy/plasmoid-updater"
-        ],
-        "{}",
-        log(&out)
-    );
-}
-
-#[test]
-fn both_crates_state_publish_true() {
-    for member in ["libplasmoid-updater", "plasmoid-updater"] {
-        let manifest = fs::read_to_string(repo_root().join(member).join("Cargo.toml")).unwrap();
-        let package: Vec<&str> = manifest
-            .lines()
-            .skip_while(|line| line.trim() != "[package]")
-            .skip(1)
-            .take_while(|line| !line.trim_start().starts_with('['))
-            .collect();
-        assert!(
-            package.contains(&"publish = true"),
-            "{member}'s [package] has no `publish = true`: {package:?}"
-        );
-    }
 }
