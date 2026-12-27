@@ -83,7 +83,14 @@ fn run_sudo_os(args: &[&OsStr]) -> Result<(), ComponentFailure> {
 /// a stuck command nor a process sudo left holding a pipe can keep the call
 /// waiting.
 pub(crate) fn run_sudo_reading_os(args: &[&OsStr]) -> Result<String, ComponentFailure> {
-    let output = run_reading_bounded(sudo().args(args), "sudo")?;
+    let mut command = sudo();
+    command.args(args);
+    run_sudo_command(command)
+}
+
+/// Runs a `sudo` command built by the caller with its standard output read.
+fn run_sudo_command(mut command: Command) -> Result<String, ComponentFailure> {
+    let output = run_reading_bounded(&mut command, "sudo")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -94,6 +101,29 @@ pub(crate) fn run_sudo_reading_os(args: &[&OsStr]) -> Result<String, ComponentFa
     }
 
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// A command that runs `program` with `args` under umask 022 through `sh -c
+/// 'umask 022; exec "$@"' sh <program> <args…>`, behind `sudo` when `elevate`
+/// is set.
+///
+/// The umask is the shell's own, so it holds whatever the umask of this run
+/// or of `sudo` is. `exec` replaces the shell with the program, leaving no
+/// shell behind: the child's process group, a signal relayed to it and its
+/// exit status are the program's own. Each argument crosses as a positional
+/// parameter, never inside the script text.
+pub(crate) fn umask_022_command(program: &str, args: &[&OsStr], elevate: bool) -> Command {
+    let mut cmd = if elevate {
+        sudo_command("sh")
+    } else {
+        Command::new("sh")
+    };
+    cmd.arg("-c")
+        .arg("umask 022; exec \"$@\"")
+        .arg("sh")
+        .arg(program)
+        .args(args);
+    cmd
 }
 
 /// Runs `command` to its own exit within [`PRIVILEGED_TIMEOUT`] while draining
@@ -251,14 +281,15 @@ pub(crate) fn sudo_command(program: &str) -> Command {
 // --- Privileged File Operations ---
 
 /// Copies a file, using sudo if the destination requires it.
+///
+/// The sudo copy runs under umask 022 through [`umask_022_command`]: it keeps
+/// the source's read and execute bits, drops the special bits (setuid, setgid,
+/// sticky) as `cp` does without `--preserve=mode`, and never gives group or
+/// others write access.
 pub(crate) fn copy_file(src: &Path, dest: &Path) -> Result<(), ComponentFailure> {
     if needs_sudo(dest) {
-        run_sudo_os(&[
-            OsStr::new("cp"),
-            OsStr::new("-f"),
-            src.as_os_str(),
-            dest.as_os_str(),
-        ])
+        let args = [OsStr::new("-f"), src.as_os_str(), dest.as_os_str()];
+        run_sudo_command(umask_022_command("cp", &args, true)).map(|_| ())
     } else {
         std::fs::copy(src, dest)
             .map_err(|e| ComponentFailure::io(FailureKind::Install, dest, e))?;
@@ -269,24 +300,25 @@ pub(crate) fn copy_file(src: &Path, dest: &Path) -> Result<(), ComponentFailure>
 /// Recursively copies a directory's contents, using sudo if the destination requires it.
 ///
 /// Uses `cp -rfT` for sudo to avoid creating a nested subdirectory when the
-/// destination already exists.
+/// destination already exists, under umask 022 through [`umask_022_command`]
+/// so group and others get no write access and the special bits are dropped.
 pub(crate) fn copy_dir(src: &Path, dest: &Path) -> Result<(), ComponentFailure> {
     if needs_sudo(dest) {
-        run_sudo_os(&[
-            OsStr::new("cp"),
-            OsStr::new("-rfT"),
-            src.as_os_str(),
-            dest.as_os_str(),
-        ])
+        let args = [OsStr::new("-rfT"), src.as_os_str(), dest.as_os_str()];
+        run_sudo_command(umask_022_command("cp", &args, true))?;
+        copy_mode_as_root(src, dest)
     } else {
         super::backup::copy_dir_recursive(src, dest)
     }
 }
 
 /// Creates directories recursively, using sudo if the path requires it.
+///
+/// A sudo-created directory gets mode 0755 at every level it creates, so the
+/// invoking user can search it whatever sudo's umask is.
 pub(crate) fn create_dir_all(path: &Path) -> Result<(), ComponentFailure> {
     if needs_sudo(path) {
-        run_sudo(&["mkdir", "-p", &path.to_string_lossy()])
+        create_dir_all_as_root(path, 0o755)
     } else {
         std::fs::create_dir_all(path)
             .map_err(|e| ComponentFailure::io(FailureKind::Install, path, e))?;
@@ -680,38 +712,106 @@ pub(crate) fn create_dir_all_as_root(path: &Path, mode: u32) -> Result<(), Compo
     }
 }
 
-/// Copies a file as root, whatever the path looks like.
+/// The permission bits a root copy keeps: every read and execute bit, owner
+/// write, and no setuid, setgid, sticky, group-write or other-write bit.
+fn root_copy_mode(mode: u32) -> u32 {
+    mode & 0o755
+}
+
+/// Gives `root` and every entry below it [`root_copy_mode`] of its mode; a
+/// link is left as it is.
+fn strip_root_copy_bits(root: &Path) -> Result<(), ComponentFailure> {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|e| ComponentFailure::io(FailureKind::Install, &path, e))?;
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            continue;
+        }
+        let mode = metadata.permissions().mode();
+        let kept = root_copy_mode(mode);
+        if kept != mode & 0o7777 {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(kept))
+                .map_err(|e| ComponentFailure::io(FailureKind::Install, &path, e))?;
+        }
+        if file_type.is_dir() {
+            let entries = std::fs::read_dir(&path)
+                .map_err(|e| ComponentFailure::io(FailureKind::Install, &path, e))?;
+            for entry in entries {
+                let entry =
+                    entry.map_err(|e| ComponentFailure::io(FailureKind::Install, &path, e))?;
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Clears the special bits and group and other write from a sudo copy at
+/// `dest`, through [`umask_022_command`]: `cp` under umask 022 already drops
+/// them from files, while a copied directory keeps the sticky bit.
+fn strip_root_copy_bits_as_root(dest: &Path) -> Result<(), ComponentFailure> {
+    let args = [
+        OsStr::new("-R"),
+        OsStr::new("ug-s,-t,go-w"),
+        OsStr::new("--"),
+        dest.as_os_str(),
+    ];
+    run_sudo_command(umask_022_command("chmod", &args, true)).map(|_| ())
+}
+
+/// Copies a file as root, whatever the path looks like. The sudo copy runs
+/// under umask 022 through [`umask_022_command`], dropping the special bits as
+/// `cp` does without `--preserve=mode` and giving group and others no write
+/// access; a root copy gets the same bits stripped below [`is_root`].
 pub(crate) fn copy_file_as_root(src: &Path, dest: &Path) -> Result<(), ComponentFailure> {
     if is_root() {
         std::fs::copy(src, dest)
             .map_err(|e| ComponentFailure::io(FailureKind::Install, dest, e))?;
-        Ok(())
+        strip_root_copy_bits(dest)
     } else {
-        run_sudo_os(&[
-            OsStr::new("cp"),
-            OsStr::new("-f"),
-            src.as_os_str(),
-            dest.as_os_str(),
-        ])
+        let args = [OsStr::new("-f"), src.as_os_str(), dest.as_os_str()];
+        run_sudo_command(umask_022_command("cp", &args, true))?;
+        strip_root_copy_bits_as_root(dest)
     }
 }
 
 /// Recursively copies a directory's contents as root, whatever the paths look
 /// like, into an existing destination without nesting it. `-H` dereferences
 /// only the command-line source, the way the user-mode copy reads a component's
-/// own path through a link while a link inside the package stays a link.
+/// own path through a link while a link inside the package stays a link. The
+/// sudo copy runs under umask 022 through [`umask_022_command`], dropping the
+/// special bits and giving group and others no write access; a root copy gets
+/// the same bits stripped below [`is_root`].
 pub(crate) fn copy_dir_as_root(src: &Path, dest: &Path) -> Result<(), ComponentFailure> {
     if is_root() {
-        super::backup::copy_dir_recursive(src, dest)
+        super::backup::copy_dir_recursive(src, dest)?;
+        strip_root_copy_bits(dest)
     } else {
-        run_sudo_os(&[
-            OsStr::new("cp"),
+        let args = [
             OsStr::new("-rfT"),
             OsStr::new("-H"),
             src.as_os_str(),
             dest.as_os_str(),
-        ])
+        ];
+        run_sudo_command(umask_022_command("cp", &args, true))?;
+        copy_mode_as_root(src, dest)?;
+        strip_root_copy_bits_as_root(dest)
     }
+}
+
+/// Gives `path` the permission bits of `reference_path` as root: `cp` leaves a
+/// folder that was there before it the mode it had.
+fn copy_mode_as_root(reference_path: &Path, path: &Path) -> Result<(), ComponentFailure> {
+    let mut reference = OsString::from("--reference=");
+    reference.push(reference_path.as_os_str());
+    run_sudo_os(&[
+        OsStr::new("chmod"),
+        &reference,
+        OsStr::new("--"),
+        path.as_os_str(),
+    ])
 }
 
 /// Removes a file as root, whatever the path looks like; a file already gone
@@ -1541,9 +1641,174 @@ mod tests {
 
         let log = std::fs::read_to_string(&sudo_log).unwrap();
         assert!(
-            log.lines().any(|line| line.starts_with("cp -rfT")),
+            log.lines()
+                .any(|line| line.starts_with("sh -c umask 022;") && line.contains(" cp -rfT -H ")),
             "the copy did not run through sudo: {log}"
         );
+        assert!(
+            log.lines()
+                .any(|line| line.contains(" chmod -R ug-s,-t,go-w -- ")),
+            "the root copy did not clear the privileged bits: {log}"
+        );
+    }
+
+    /// The copies a root run makes run under umask 022 whatever the run's or
+    /// sudo's umask is, and leave no setuid, setgid, sticky, group-write or
+    /// other-write bit on a file or a folder; a link stays a link.
+    #[test]
+    fn root_copies_run_under_umask_022_and_keep_no_privileged_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+
+        if is_root() {
+            return; // root takes the direct copy branch
+        }
+
+        if std::env::var_os("PU_TEST_ROOT_COPY_CHILD").is_some() {
+            fn mode(path: &Path) -> u32 {
+                std::fs::symlink_metadata(path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777
+            }
+            fn set(path: &Path, bits: u32) {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+            }
+
+            let root = PathBuf::from(std::env::var("PU_TEST_ROOT_COPY_ROOT").unwrap());
+            let fake = std::env::var("PU_TEST_FAKE_SUDO").unwrap();
+            let resolved = Command::new("sh")
+                .args(["-c", "command -v sudo"])
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&resolved.stdout).trim(),
+                fake,
+                "a real sudo would run against a system path"
+            );
+
+            let outside = root.join("outside");
+            std::fs::write(&outside, b"SECRET").unwrap();
+            set(&outside, 0o600);
+            let src = root.join("src");
+            std::fs::create_dir_all(src.join("sub")).unwrap();
+            std::fs::write(src.join("setuid.sh"), b"#!/bin/sh\n").unwrap();
+            std::fs::write(src.join("plain"), b"x").unwrap();
+            std::fs::write(src.join("sgid"), b"x").unwrap();
+            std::fs::write(src.join("sticky-file"), b"x").unwrap();
+            std::fs::write(src.join("sub/inside"), b"x").unwrap();
+            std::os::unix::fs::symlink(&outside, src.join("link")).unwrap();
+            set(&src, 0o711);
+            set(&src.join("setuid.sh"), 0o4755);
+            set(&src.join("plain"), 0o666);
+            set(&src.join("sgid"), 0o2755);
+            set(&src.join("sticky-file"), 0o1777);
+            set(&src.join("sub"), 0o1777);
+            set(&src.join("sub/inside"), 0o644);
+            let dest = root.join("dest");
+            std::fs::create_dir_all(&dest).unwrap();
+            set(&dest, 0o755);
+
+            copy_dir_as_root(&src, &dest).unwrap();
+
+            for (path, expected) in [
+                (&dest, 0o711),
+                (&dest.join("setuid.sh"), 0o755),
+                (&dest.join("plain"), 0o644),
+                (&dest.join("sgid"), 0o755),
+                (&dest.join("sticky-file"), 0o755),
+                (&dest.join("sub"), 0o755),
+                (&dest.join("sub/inside"), 0o644),
+            ] {
+                assert_eq!(mode(path), expected, "{path:?}");
+            }
+            assert!(
+                std::fs::symlink_metadata(dest.join("link"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "a link inside the copy was dereferenced"
+            );
+            assert_eq!(mode(&outside), 0o600, "the link's target was touched");
+
+            let file_src = root.join("file-src");
+            std::fs::write(&file_src, b"x").unwrap();
+            set(&file_src, 0o4755);
+            let file_dest = root.join("file-dest");
+            copy_file_as_root(&file_src, &file_dest).unwrap();
+            assert_eq!(mode(&file_dest), 0o755);
+            assert_eq!(mode(&file_dest) & 0o7022, 0);
+            assert_eq!(mode(&file_dest) & 0o444, 0o444);
+
+            let stripped = root.join("stripped");
+            std::fs::create_dir_all(stripped.join("sticky")).unwrap();
+            std::fs::write(stripped.join("setuid"), b"x").unwrap();
+            set(&stripped.join("sticky"), 0o1777);
+            set(&stripped.join("setuid"), 0o4755);
+            set(&outside, 0o666);
+            std::os::unix::fs::symlink(&outside, stripped.join("link")).unwrap();
+            strip_root_copy_bits(&stripped).unwrap();
+            assert_eq!(mode(&outside), 0o666, "the link's target was touched");
+            assert_eq!(mode(&stripped), 0o755);
+            assert_eq!(mode(&stripped.join("sticky")), 0o755);
+            assert_eq!(mode(&stripped.join("setuid")), 0o755);
+
+            std::fs::write(root.join("done"), b"ok").unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake_sudo = bin.join("sudo");
+        // A sudo that runs its command under a strict umask, as a sudoers
+        // umask setting does.
+        std::fs::write(
+            &fake_sudo,
+            "#!/bin/sh\numask 077\nif [ \"$1\" = -n ]; then shift; fi\n\
+             printf '%s\\n' \"$*\" >> \"$PU_TEST_SUDO_LOG\"\nexec \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sudo_log = root.join("sudo.log");
+        let path = OsString::from(format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        ));
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "installer::privilege::tests::root_copies_run_under_umask_022_and_keep_no_privileged_bits",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", path)
+            .env("PU_TEST_SUDO_LOG", &sudo_log)
+            .env("PU_TEST_ROOT_COPY_CHILD", "1")
+            .env("PU_TEST_ROOT_COPY_ROOT", &root)
+            .env("PU_TEST_FAKE_SUDO", &fake_sudo)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && root.join("done").exists(),
+            "child run failed: {}\n--- stdout\n{}\n--- stderr\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+
+        let log = std::fs::read_to_string(&sudo_log).unwrap();
+        for line in log.lines().filter(|line| line.contains(" cp ")) {
+            assert!(
+                line.starts_with("sh -c umask 022;") && !line.contains("--preserve=mode"),
+                "a root copy did not run under umask 022 without --preserve=mode: {line}"
+            );
+        }
     }
 
     const SUDO_REFUSAL_CHILD: &str =

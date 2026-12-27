@@ -147,7 +147,8 @@ fn entries_by_the_author<'a>(
     component: &InstalledComponent,
     candidates: &[&'a StoreEntry],
 ) -> Vec<&'a StoreEntry> {
-    let Some(metadata) = super::discovery::read_metadata(&component.path) else {
+    let Some(metadata) = super::discovery::read_metadata(&component.path, component.component_type)
+    else {
         return Vec::new();
     };
     let authors = metadata.author_names();
@@ -349,6 +350,38 @@ mod tests {
             make_entry_by(100, "Clock", 709, "2026-09-01T00:00:00+00:00", "elwynn18");
         let other_uploader =
             make_entry_by(300, "Clock", 708, "2026-10-01T00:00:00+00:00", "someone");
+
+        assert_eq!(
+            resolve_with(&component, &[other_uploader.clone(), own_uploader.clone()]),
+            Some(by_name(100))
+        );
+        assert_eq!(
+            resolve_with(&component, &[own_uploader, other_uploader]),
+            Some(by_name(100))
+        );
+    }
+
+    /// An SDDM theme's author comes from its trimmed `[SddmGreeterTheme]`
+    /// `Author` value, never from a `metadata.json` beside it, and narrows
+    /// several same-named type-101 store entries.
+    #[test]
+    fn an_sddm_theme_author_from_its_section_narrows_same_named_store_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("metadata.desktop"),
+            "[SddmGreeterTheme]\nName=QTStep \nVersion=0.1\nAuthor= l4k1 \r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("metadata.json"),
+            r#"{"KPlugin": {"Name": "QTStep", "Authors": [{"Name": "json-author"}]}}"#,
+        )
+        .unwrap();
+        let mut component = make_component("QTStep", "QTStep", ComponentType::SddmTheme);
+        component.path = dir.path().to_path_buf();
+        let own_uploader = make_entry_by(100, "QTStep", 101, "2026-09-01T00:00:00+00:00", "l4k1");
+        let other_uploader =
+            make_entry_by(300, "QTStep", 101, "2026-10-01T00:00:00+00:00", "someone");
 
         assert_eq!(
             resolve_with(&component, &[other_uploader.clone(), own_uploader.clone()]),

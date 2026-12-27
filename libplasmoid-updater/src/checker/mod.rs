@@ -17,7 +17,7 @@ use crate::{
 };
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 
-pub(crate) use discovery::{find_installed, read_metadata};
+pub(crate) use discovery::{SDDM_SECTION, find_installed, read_metadata, trim_sddm_value};
 
 /// Pre-built lookup tables for resolving component content IDs.
 ///

@@ -695,6 +695,19 @@ fn judge(record: &Path, bytes: &[u8], base: &Path) -> Result<PathBuf, Refusal> {
     Ok(backup)
 }
 
+/// Restores `component` from `backup`, but for an SDDM theme whose folder is
+/// whole, which stays as it is; returns whether a restore happened.
+fn put_back(
+    backup: &Path,
+    component: &Path,
+    component_type: ComponentType,
+) -> Result<bool, ComponentFailure> {
+    if super::install::is_whole_sddm_theme(component, component_type) {
+        return Ok(false);
+    }
+    restore_component(backup, component).map(|()| true)
+}
+
 /// Puts back every component a killed run left with a record whose backup is
 /// there, removes the records no reader accepts and warns about the ones it
 /// keeps. A lost record is left to the check, which knows whether an update is
@@ -709,24 +722,30 @@ pub(crate) fn repair(sites: &RecordSites) {
     let found = sites.records();
     for record in found.records {
         match record.state {
-            State::Pending(backup) => match restore_component(&backup, &record.component) {
-                Ok(()) => {
-                    log::info!(
-                        target: "restore",
-                        "restored {:?} from {backup:?} after an interrupted install",
-                        record.component
-                    );
-                    sites.remove(&record.path);
-                }
-                Err(e) => warn_once(
-                    "restore",
-                    &record.path,
-                    format_args!(
-                        "failed to restore {:?} from its backup {backup:?} ({}); its install record stays, so the next run tries again",
-                        record.component, e.message
+            State::Pending(backup) => {
+                let parent = record.component.parent().unwrap_or(&record.component);
+                let component_type = super::install::component_type_for_dir(parent);
+                match put_back(&backup, &record.component, component_type) {
+                    Ok(restored) => {
+                        if restored {
+                            log::info!(
+                                target: "restore",
+                                "restored {:?} from {backup:?} after an interrupted install",
+                                record.component
+                            );
+                        }
+                        sites.remove(&record.path);
+                    }
+                    Err(e) => warn_once(
+                        "restore",
+                        &record.path,
+                        format_args!(
+                            "failed to restore {:?} from its backup {backup:?} ({}); its install record stays, so the next run tries again",
+                            record.component, e.message
+                        ),
                     ),
-                ),
-            },
+                }
+            }
             State::Held { why, .. } => warn_once(
                 "record",
                 &record.path,
@@ -793,8 +812,9 @@ impl RecordRows {
 }
 
 /// One row per discovered component a pending or kept record belongs to, each
-/// named and placed as that component, or one row named by the record's own
-/// file name when no discovered component sits at its path.
+/// named and placed as that component, or one row whose name is the component's
+/// metadata name for an SDDM theme and the record's own file name otherwise
+/// when no discovered component sits at its path.
 #[expect(
     clippy::unnecessary_debug_formatting,
     reason = "the record path is store-controlled: Display prints a newline in it raw"
@@ -817,12 +837,7 @@ pub(crate) fn record_rows(sites: &RecordSites, components: &[InstalledComponent]
             .filter(|component| normalize_path(&component.path) == wanted)
             .collect();
         if owners.is_empty() {
-            let name = record
-                .component
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
+            let name = super::install::interrupted_component_name(&record.component);
             rows.rows
                 .push(Diagnostic::new(name, record.component, reason));
         } else {
@@ -1018,14 +1033,17 @@ pub(super) fn settle_prior(
         }
     };
     match record.state {
-        State::Pending(backup) => match restore_component(&backup, &component.path) {
-            Ok(()) => {
-                log::info!(
-                    target: "restore",
-                    "restored {:?} from {backup:?} before updating it",
-                    component.path
-                );
-                sites.remove_or_err(&record.path).map_err(|e| {
+        State::Pending(backup) => {
+            match put_back(&backup, &component.path, component.component_type) {
+                Ok(restored) => {
+                    if restored {
+                        log::info!(
+                            target: "restore",
+                            "restored {:?} from {backup:?} before updating it",
+                            component.path
+                        );
+                    }
+                    sites.remove_or_err(&record.path).map_err(|e| {
                     ComponentFailure::new(
                         FailureKind::Install,
                         format!(
@@ -1034,16 +1052,17 @@ pub(super) fn settle_prior(
                         ),
                     )
                 })?;
-                Ok(Prior::None)
+                    Ok(Prior::None)
+                }
+                Err(e) => Err(ComponentFailure::new(
+                    FailureKind::RestoreFailed,
+                    format!(
+                        "an interrupted install may have left it half-written, and restoring its backup {backup:?} failed ({}); its install record {:?} stays so the next run tries again",
+                        e.message, record.path
+                    ),
+                )),
             }
-            Err(e) => Err(ComponentFailure::new(
-                FailureKind::RestoreFailed,
-                format!(
-                    "an interrupted install may have left it half-written, and restoring its backup {backup:?} failed ({}); its install record {:?} stays so the next run tries again",
-                    e.message, record.path
-                ),
-            )),
-        },
+        }
         State::Lost(_) => Ok(Prior::Lost),
         State::Held { why, .. } => Err(ComponentFailure::new(
             FailureKind::Install,
@@ -1163,16 +1182,29 @@ impl Open {
             Self::None => return Ok(()),
         };
         sites.remove_or_err(&record).map_err(|e| {
-            let message = if unconfirmed {
-                format!(
-                    "updated, but its install record {record:?}, if the timed-out write left one, could not be removed ({e}), so the KNewStuff registry was not updated; delete that record by hand if it exists, or the next update that can read and write its directory first puts the old version back from its backup"
-                )
+            let (if_left, by_hand) = if unconfirmed {
+                (", if the timed-out write left one,", " if it exists")
+            } else {
+                ("", "")
+            };
+            // The next update leaves a whole SDDM theme as it is, so its line
+            // announces no rollback.
+            let is_sddm_theme = record.parent().is_some_and(|dir| {
+                super::install::component_type_for_dir(dir) == ComponentType::SddmTheme
+            });
+            let rollback = if is_sddm_theme {
+                String::new()
             } else {
                 format!(
-                    "updated, but its install record {record:?} could not be removed ({e}), so the KNewStuff registry was not updated; delete that record by hand, or the next update that can read and write its directory first puts the old version back from its backup"
+                    "; delete that record by hand{by_hand}, or the next update that can read and write its directory first puts the old version back from its backup"
                 )
             };
-            ComponentFailure::new(FailureKind::Registry, message)
+            ComponentFailure::new(
+                FailureKind::Registry,
+                format!(
+                    "updated, but its install record {record:?}{if_left} could not be removed ({e}), so the KNewStuff registry was not updated{rollback}"
+                ),
+            )
         })
     }
 
@@ -1542,6 +1574,138 @@ mod tests {
             "{}",
             failure.message
         );
+    }
+
+    /// A pending record beside a whole SDDM theme leaves the theme as it is
+    /// when the next update settles it, removes the record with no restore
+    /// line, and puts the backup back when the folder is not whole; another
+    /// component type is restored even holding a theme's metadata.
+    #[test]
+    fn a_whole_sddm_themes_pending_record_is_cleared_without_a_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let themes = root.join("themes");
+        std::fs::create_dir_all(&themes).unwrap();
+        let base = root.join("base");
+        let component = themes.join("t");
+        let backup = base.join("2020-01-01T00-00-00/sddm-themes/t");
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(
+            backup.join("metadata.desktop"),
+            "[SddmGreeterTheme]\nName=T\nVersion=0.1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            backup.join("theme.conf.user"),
+            b"[General]\nbackground=a.png\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&component).unwrap();
+        std::fs::write(
+            component.join("metadata.desktop"),
+            "[SddmGreeterTheme]\nName=T\nVersion=2.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            component.join("theme.conf.user"),
+            b"[General]\nbackground=b.png\n",
+        )
+        .unwrap();
+        std::fs::write(component.join("b.png"), b"SECOND").unwrap();
+        std::fs::write(record_path(&component), line(&backup)).unwrap();
+        let sites = RecordSites {
+            dirs: vec![themes.clone()],
+            base: base.clone(),
+            system: false,
+            ..sites(&root, false)
+        };
+        let slot = super::super::InstallSlot::new();
+        let guard = slot.acquire();
+        let installed = InstalledComponent::new("T", "t", ComponentType::SddmTheme, &component);
+
+        let mut prior = Prior::Lost;
+        let logs = crate::testutil::logs::captured_logs_while(|| {
+            prior = settle_prior(&sites, &installed, &guard).unwrap();
+        });
+
+        assert!(matches!(prior, Prior::None));
+        assert_eq!(
+            std::fs::read_to_string(component.join("metadata.desktop")).unwrap(),
+            "[SddmGreeterTheme]\nName=T\nVersion=2.0\n",
+            "the whole theme was restored over"
+        );
+        assert_eq!(
+            std::fs::read(component.join("theme.conf.user")).unwrap(),
+            b"[General]\nbackground=b.png\n"
+        );
+        assert_eq!(std::fs::read(component.join("b.png")).unwrap(), b"SECOND");
+        assert!(!record_path(&component).exists(), "the record stayed");
+        assert!(
+            !crate::testutil::logs::naming(&logs, &component.to_string_lossy())
+                .iter()
+                .any(|line| line.contains("restored")),
+            "a restore was logged for a theme left alone: {logs:?}"
+        );
+
+        // The repair's own decision treats a whole SDDM theme alike and
+        // another type as resting on its backup.
+        assert!(matches!(
+            put_back(&backup, &component, ComponentType::SddmTheme),
+            Ok(false)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(component.join("metadata.desktop")).unwrap(),
+            "[SddmGreeterTheme]\nName=T\nVersion=2.0\n"
+        );
+        assert!(put_back(&backup, &component, ComponentType::PlasmaWidget).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(component.join("metadata.desktop")).unwrap(),
+            "[SddmGreeterTheme]\nName=T\nVersion=0.1\n"
+        );
+        std::fs::write(
+            component.join("metadata.desktop"),
+            "[SddmGreeterTheme]\nName=T\nVersion=2.0\n",
+        )
+        .unwrap();
+
+        // A folder that is not whole (the swap's first rename already moved
+        // it) is restored from the backup and the restore is logged.
+        std::fs::remove_dir_all(&component).unwrap();
+        std::fs::write(record_path(&component), line(&backup)).unwrap();
+        let mut prior = Prior::Lost;
+        let logs = crate::testutil::logs::captured_logs_while(|| {
+            prior = settle_prior(&sites, &installed, &guard).unwrap();
+        });
+        assert!(matches!(prior, Prior::None));
+        assert_eq!(
+            std::fs::read_to_string(component.join("metadata.desktop")).unwrap(),
+            "[SddmGreeterTheme]\nName=T\nVersion=0.1\n"
+        );
+        assert!(!record_path(&component).exists());
+        assert!(
+            logs.iter()
+                .any(|line| line.contains("restored") && line.contains("before updating it")),
+            "the real restore was not logged: {logs:?}"
+        );
+
+        // Another component type is restored even when its folder holds a
+        // theme's metadata: only SDDM themes are left alone.
+        let widget = themes.join("w");
+        std::fs::create_dir_all(&widget).unwrap();
+        std::fs::write(
+            widget.join("metadata.desktop"),
+            "[SddmGreeterTheme]\nName=W\nVersion=2.0\n",
+        )
+        .unwrap();
+        let widget_backup = base.join("2020-01-01T00-00-00/sddm-themes/w");
+        std::fs::create_dir_all(&widget_backup).unwrap();
+        std::fs::write(widget_backup.join("marker"), b"old").unwrap();
+        std::fs::write(record_path(&widget), line(&widget_backup)).unwrap();
+        let widget_component =
+            InstalledComponent::new("W", "w", ComponentType::PlasmaWidget, &widget);
+        let prior = settle_prior(&sites, &widget_component, &guard).unwrap();
+        assert!(matches!(prior, Prior::None));
+        assert_eq!(std::fs::read(widget.join("marker")).unwrap(), b"old");
     }
 
     /// A record that cannot be opened in a site that cannot be listed may be

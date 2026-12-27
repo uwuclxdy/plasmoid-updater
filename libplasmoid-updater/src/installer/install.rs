@@ -9,12 +9,19 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{ErrorKind, Read},
-    os::unix::process::CommandExt as _,
+    os::unix::{
+        fs::{MetadataExt as _, PermissionsExt as _},
+        process::CommandExt as _,
+    },
     path::{Path, PathBuf},
 };
 
 use nix::{
-    sys::signal::{Signal, killpg},
+    fcntl::{AT_FDCWD, AtFlags, OFlag, openat},
+    sys::{
+        signal::{Signal, killpg},
+        stat::{Mode, fstatat},
+    },
     unistd::Pid,
 };
 
@@ -24,6 +31,7 @@ use crate::{
     FailureKind,
     paths::Trust,
     types::{ComponentType, InstalledComponent},
+    version::normalize_version,
 };
 
 const COLOR_SCHEME_EXTENSIONS: &[&str] = &[".colors", ".colorscheme"];
@@ -194,12 +202,25 @@ fn read_metadata_for_query(path: &Path, target: &str) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
+/// The metadata file names a component type reads: an SDDM theme's
+/// `metadata.desktop` alone, every other type's both files.
+fn metadata_file_names(component_type: ComponentType) -> &'static [&'static str] {
+    if component_type == ComponentType::SddmTheme {
+        &["metadata.desktop"]
+    } else {
+        &["metadata.json", "metadata.desktop"]
+    }
+}
+
 /// The first read failure among a package's regular metadata files, so a
 /// refusal names the file this module could not read rather than claiming the
 /// package records no id.
-fn unreadable_metadata(package_dir: &Path) -> Option<ComponentFailure> {
-    ["metadata.json", "metadata.desktop"]
-        .into_iter()
+fn unreadable_metadata(
+    package_dir: &Path,
+    component_type: ComponentType,
+) -> Option<ComponentFailure> {
+    metadata_file_names(component_type)
+        .iter()
         .map(|name| package_dir.join(name))
         .filter(|path| is_regular_file(path))
         .find_map(|path| read_metadata_text(&path).err())
@@ -287,6 +308,18 @@ fn remove_dead_copy(path: &Path, target: &str) {
     }
 }
 
+/// Removes the tree a swap moved aside to `temp_old`, under the
+/// `.plasmoid-updater-new` name where that one is free: a removal killed
+/// halfway then leaves its rest under the name [`settle_hidden_siblings`]
+/// always drops, never under the one it puts back when the component's folder
+/// is gone by then.
+fn remove_replaced_tree(temp_old: &Path, temp_new: &Path, target: &str) {
+    let renamed = matches!(path_present(temp_old), Ok(true))
+        && matches!(path_present(temp_new), Ok(false))
+        && privilege::rename(temp_old, temp_new).is_ok();
+    remove_dead_copy(if renamed { temp_new } else { temp_old }, target);
+}
+
 /// Installs a single file to `dest` atomically.
 ///
 /// Copies `src` to a hidden sibling path (`.{name}.plasmoid-updater-new`), then
@@ -349,7 +382,7 @@ pub(super) fn atomic_install_dir(src: &Path, dest: &Path) -> Result<(), Componen
         privilege::rename(&temp_new, dest)?;
     }
 
-    remove_dead_copy(&temp_old, "install");
+    remove_replaced_tree(&temp_old, &temp_new, "install");
     Ok(())
 }
 
@@ -505,6 +538,7 @@ pub(crate) fn stranded_components(system: bool) -> Vec<(String, PathBuf)> {
 /// The stranded components of one directory, each with its display name and
 /// install path.
 fn stranded_in_dir(dir: &Path) -> Vec<(String, PathBuf)> {
+    let component_type = component_type_for_dir(dir);
     let mut stranded = Vec::new();
     for component in sibling_component_names(dir) {
         let dest = dir.join(&component);
@@ -515,18 +549,74 @@ fn stranded_in_dir(dir: &Path) -> Vec<(String, PathBuf)> {
         }
         let old = temp_sibling(&dest, TEMP_OLD_SUFFIX);
         if path_present(&old).unwrap_or(false) {
-            stranded.push((stranded_display_name(&old, &component), dest));
+            stranded.push((
+                stranded_display_name(&old, &component, component_type),
+                dest,
+            ));
         }
     }
     stranded
 }
 
+/// The component type a type folder holds, whose metadata reader a stranded
+/// tree's display name uses: only `[SddmGreeterTheme]`'s folder reads its
+/// metadata differently.
+pub(super) fn component_type_for_dir(dir: &Path) -> ComponentType {
+    ComponentType::all()
+        .iter()
+        .copied()
+        .find(|component_type| {
+            component_type.system_path() == dir
+                || (!component_type.user_path().as_os_str().is_empty()
+                    && component_type.user_path() == dir)
+        })
+        .unwrap_or(ComponentType::PlasmaWidget)
+}
+
 /// A stranded tree's display name from its metadata, or its directory name when
 /// the metadata is unreadable.
-fn stranded_display_name(tree: &Path, directory_name: &str) -> String {
-    crate::checker::read_metadata(tree)
+fn stranded_display_name(
+    tree: &Path,
+    directory_name: &str,
+    component_type: ComponentType,
+) -> String {
+    if component_type == ComponentType::SddmTheme {
+        return sddm_metadata_value(tree, "Name").unwrap_or_else(|| directory_name.to_string());
+    }
+    crate::checker::read_metadata(tree, component_type)
         .and_then(|metadata| metadata.name().map(str::to_string))
         .unwrap_or_else(|| directory_name.to_string())
+}
+
+/// The display name a check gives a component an install record holds at a
+/// path no discovered component sits at. An SDDM theme reads its
+/// `[SddmGreeterTheme]` `Name` from its folder or its hidden swap sibling
+/// without a warning of its own; every other type keeps the directory name the
+/// record carries.
+pub(crate) fn interrupted_component_name(component: &Path) -> String {
+    let parent = component.parent().unwrap_or(component);
+    interrupted_component_name_for(component, component_type_for_dir(parent))
+}
+
+fn interrupted_component_name_for(component: &Path, component_type: ComponentType) -> String {
+    let directory_name = component
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    if component_type != ComponentType::SddmTheme {
+        return directory_name;
+    }
+    for tree in [
+        component.to_path_buf(),
+        temp_sibling(component, TEMP_OLD_SUFFIX),
+        temp_sibling(component, TEMP_NEW_SUFFIX),
+    ] {
+        if let Some(name) = sddm_metadata_value(&tree, "Name") {
+            return name;
+        }
+    }
+    directory_name
 }
 
 /// Settles the hidden siblings beside `dest` from the evidence they carry.
@@ -560,13 +650,13 @@ fn settle_hidden_siblings(dest: &Path, target: &str) -> Result<(), ComponentFail
     );
 
     if dest_present {
-        remove_dead_copy(&temp_old, target);
+        remove_replaced_tree(&temp_old, &temp_new, target);
         remove_dead_copy(&temp_new, target);
         return Ok(());
     }
     if new_present && old_present {
         privilege::rename(&temp_new, dest)?;
-        remove_dead_copy(&temp_old, target);
+        remove_replaced_tree(&temp_old, &temp_new, target);
         log::info!(target: target, "finished an interrupted swap at {dest:?}");
         return Ok(());
     }
@@ -694,6 +784,152 @@ pub(super) fn patch_metadata_desktop(
     Ok(())
 }
 
+/// The key and value a `metadata.desktop` line holds, ignoring the blanks
+/// KConfig allows around the key and comment lines.
+fn sddm_key_value(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim_matches(|c| matches!(c, ' ' | '\t' | '\r'));
+    if trimmed.starts_with('#') || trimmed.starts_with(';') {
+        return None;
+    }
+    let (key, value) = line.split_once('=')?;
+    Some((key.trim_matches(|c| matches!(c, ' ' | '\t' | '\r')), value))
+}
+
+/// The section title a `metadata.desktop` line declares, found as the
+/// freedesktop entry parser finds a section header: a `[` after a prefix
+/// holding no `=` (a byte order mark included), a non-empty title up to `]`
+/// holding no `[`, and only blanks or a comment after the closing bracket.
+fn sddm_header_title(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start_matches([' ', '\t', '\r']);
+    if trimmed.starts_with('#') || trimmed.starts_with(';') {
+        return None;
+    }
+    let open = line.find('[')?;
+    if line[..open].contains('=') {
+        return None;
+    }
+    let rest = &line[open + 1..];
+    let close = rest.find([']', '['])?;
+    let (title, after) = rest.split_at(close);
+    let after = after.strip_prefix(']')?;
+    let after = after.trim_start_matches([' ', '\t', '\r']);
+    (!title.is_empty() && (after.is_empty() || after.starts_with('#') || after.starts_with(';')))
+        .then_some(title)
+}
+
+/// Replaces the `Version` line inside the `[SddmGreeterTheme]` section of a
+/// `metadata.desktop` body with `Version=<new_version>`, or adds that line
+/// inside the section where it has none. Every other byte of the body stays as
+/// it was: line ends, comments and other sections' `Version` lines included.
+fn patch_sddm_version_content(content: &str, new_version: &str) -> Option<String> {
+    let mut lines: Vec<(&str, &str)> = Vec::new();
+    let mut rest = content;
+    while !rest.is_empty() {
+        if let Some(at) = rest.find('\n') {
+            let (through, tail) = rest.split_at(at + 1);
+            let (body, ending) = match through.strip_suffix("\r\n") {
+                Some(body) => (body, "\r\n"),
+                None => (&through[..through.len() - 1], "\n"),
+            };
+            lines.push((body, ending));
+            rest = tail;
+        } else {
+            lines.push((rest, ""));
+            rest = "";
+        }
+    }
+    let header = lines
+        .iter()
+        .position(|(body, _)| sddm_header_title(body) == Some(crate::checker::SDDM_SECTION))?;
+    let is_header = |body: &str| sddm_header_title(body).is_some();
+    let end = lines[header + 1..]
+        .iter()
+        .position(|(body, _)| is_header(body))
+        .map_or(lines.len(), |offset| header + 1 + offset);
+    let version_at = lines[header + 1..end]
+        .iter()
+        .position(|(body, _)| sddm_key_value(body).is_some_and(|(key, _)| key == "Version"))
+        .map(|offset| header + 1 + offset);
+    let eol = if lines.iter().any(|(_, ending)| *ending == "\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let insert_at = match version_at {
+        Some(_) => None,
+        None if end < lines.len() => Some(end),
+        None => Some(lines.len()),
+    };
+    let mut out = String::with_capacity(content.len() + 32);
+    for (index, (body, ending)) in lines.iter().enumerate() {
+        if insert_at == Some(index) && end < lines.len() {
+            out.push_str("Version=");
+            out.push_str(new_version);
+            out.push_str(eol);
+        }
+        if version_at == Some(index) {
+            out.push_str("Version=");
+            out.push_str(new_version);
+        } else {
+            out.push_str(body);
+        }
+        out.push_str(ending);
+    }
+    if insert_at == Some(lines.len()) {
+        if lines.last().is_some_and(|(_, ending)| ending.is_empty()) {
+            out.push_str(eol);
+            out.push_str("Version=");
+            out.push_str(new_version);
+        } else {
+            out.push_str("Version=");
+            out.push_str(new_version);
+            out.push_str(eol);
+        }
+    }
+    Some(out)
+}
+
+/// Patches an SDDM theme's `metadata.desktop` `Version` line in its
+/// `[SddmGreeterTheme]` section.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the metadata path is store-controlled: Display prints a newline in it raw"
+)]
+pub(super) fn patch_sddm_metadata_desktop(
+    metadata_path: &Path,
+    new_version: &str,
+) -> Result<(), ComponentFailure> {
+    if !is_regular_file(metadata_path) {
+        return Err(install_failure(format!(
+            "{metadata_path:?} is not a regular file"
+        )));
+    }
+    let content = read_metadata_text(metadata_path)?;
+    let Some(patched) = patch_sddm_version_content(&content, new_version) else {
+        return Err(no_sddm_theme());
+    };
+    privilege::write_file(metadata_path, patched.as_bytes())?;
+    Ok(())
+}
+
+/// Reads a value from an SDDM theme's `[SddmGreeterTheme]` section, trimmed of
+/// the blanks, tabs and carriage returns around it. Only `metadata.desktop`
+/// counts for this type: a `metadata.json` beside it changes nothing.
+pub(super) fn sddm_metadata_value(package_dir: &Path, key: &str) -> Option<String> {
+    let path = package_dir.join("metadata.desktop");
+    if !is_regular_file(&path) || !metadata_size_ok(&path) {
+        return None;
+    }
+    let content = fs::read_to_string(&path).ok()?;
+    let entry = freedesktop_entry_parser::Entry::parse(content.as_bytes()).ok()?;
+    let section = entry.section(crate::checker::SDDM_SECTION)?;
+    section
+        .attr(key)
+        .first()
+        .map(|value| crate::checker::trim_sddm_value(value).to_string())
+        .filter(|value| !value.is_empty())
+}
+
 fn install_failure(message: impl Into<String>) -> ComponentFailure {
     ComponentFailure::new(FailureKind::Install, message)
 }
@@ -702,12 +938,17 @@ fn install_failure(message: impl Into<String>) -> ComponentFailure {
 
 /// The non-empty plugin id a package records, from `metadata.json`
 /// `KPlugin.Id` when it carries one and from `metadata.desktop`
-/// `X-KDE-PluginInfo-Name` otherwise.
+/// `X-KDE-PluginInfo-Name` otherwise. An SDDM theme reads `metadata.desktop`
+/// alone: a `metadata.json` in its folder changes nothing.
 ///
 /// Only a regular metadata file is read, and a `KPlugin` that is not an object
 /// carries no id: either way the answer falls through to the next source.
-pub(super) fn plugin_id(package_dir: &Path) -> Option<String> {
-    json_plugin_id(package_dir).or_else(|| desktop_plugin_id(package_dir))
+pub(super) fn plugin_id(package_dir: &Path, component_type: ComponentType) -> Option<String> {
+    if component_type == ComponentType::SddmTheme {
+        desktop_plugin_id(package_dir)
+    } else {
+        json_plugin_id(package_dir).or_else(|| desktop_plugin_id(package_dir))
+    }
 }
 
 /// The non-empty `KPlugin.Id` a package's `metadata.json` records.
@@ -927,18 +1168,40 @@ pub(super) fn verify_package_plugin_id(
     extract_dir: &Path,
     component: &InstalledComponent,
 ) -> Result<(), ComponentFailure> {
-    let Some(installed_id) = plugin_id(&component.path) else {
+    let Some(installed_id) = plugin_id(&component.path, component.component_type) else {
         return Ok(());
     };
+    if component.component_type == ComponentType::SddmTheme {
+        // The package side is the theme folder the archive installs; when the
+        // archive has none, or several without its name, the install refuses
+        // it with the theme-folder line once the install slot is near.
+        let Ok(package_dir) = locate_sddm_theme_dir(extract_dir, &component.directory_name) else {
+            return Ok(());
+        };
+        return plugin_id_refusal(&installed_id, Some(&package_dir), component.component_type);
+    }
     let package_dir = find_package_dir(extract_dir);
-    match package_dir.as_deref().and_then(plugin_id) {
+    plugin_id_refusal(
+        &installed_id,
+        package_dir.as_deref(),
+        component.component_type,
+    )
+}
+
+/// Compares a package root's plugin id with the installed one, refusing a
+/// different or missing id.
+fn plugin_id_refusal(
+    installed_id: &str,
+    package_dir: Option<&Path>,
+    component_type: ComponentType,
+) -> Result<(), ComponentFailure> {
+    match package_dir.and_then(|dir| plugin_id(dir, component_type)) {
         Some(package_id) if package_id == installed_id => Ok(()),
         Some(package_id) => Err(install_failure(format!(
             "store entry is a different widget: installed {installed_id:?}, package {package_id:?}"
         ))),
         None => Err(package_dir
-            .as_deref()
-            .and_then(unreadable_metadata)
+            .and_then(|dir| unreadable_metadata(dir, component_type))
             .unwrap_or_else(|| {
                 install_failure(format!(
                     "store entry is a different widget: installed {installed_id:?}, the package records no plugin id"
@@ -985,12 +1248,24 @@ fn kpackagetool_timeout() -> std::time::Duration {
 /// The not-installed answer this module matches is English text and
 /// kpackagetool prints it in the locale it inherits, so every call runs in the
 /// C locale. `sudo` resets the environment, so there the locale goes through
-/// `env`, which `sudo` passes on to the tool.
+/// `env`, which `sudo` passes on to the tool. A `--global` install runs under
+/// umask 022 through [`privilege::umask_022_command`], on both the root route
+/// and the `sudo` route, whatever the umask of the run or of `sudo` is.
 fn kpackagetool_cmd(kpackage_type: &str, global: bool) -> (std::process::Command, Route) {
     let (mut cmd, route) = if global && !privilege::is_root() {
-        let mut cmd = privilege::sudo_command("env");
-        cmd.args(["LC_ALL=C", "LANGUAGE=C", "kpackagetool6"]);
-        (cmd, Route::Elevated)
+        let args = [
+            OsStr::new("LC_ALL=C"),
+            OsStr::new("LANGUAGE=C"),
+            OsStr::new("kpackagetool6"),
+        ];
+        (
+            privilege::umask_022_command("env", &args, true),
+            Route::Elevated,
+        )
+    } else if global {
+        let mut cmd = privilege::umask_022_command("kpackagetool6", &[], false);
+        cmd.env("LC_ALL", "C").env("LANGUAGE", "C");
+        (cmd, Route::Direct)
     } else {
         let mut cmd = std::process::Command::new("kpackagetool6");
         cmd.env("LC_ALL", "C").env("LANGUAGE", "C");
@@ -1461,7 +1736,7 @@ pub(super) fn prepare_package(
     // leave those two addresses apart, so it is refused here, where no step
     // has written the component.
     if kpackagetool_plugin_id(&package_dir).is_none() {
-        return Err(unreadable_metadata(&package_dir).unwrap_or_else(|| {
+        return Err(unreadable_metadata(&package_dir, component.component_type).unwrap_or_else(|| {
             install_failure(if is_regular_file(&metadata_json) {
                 "the package's metadata.json records no plugin id, which kpackagetool6 needs to install it"
             } else {
@@ -1575,13 +1850,11 @@ fn has_component_structure(dir: &Path, component_type: ComponentType) -> bool {
                 || is_directory(&dir.join("widgets"))
                 || is_regular_file(&dir.join("metadata.desktop"))
         }
-        ComponentType::SddmTheme => {
-            is_regular_file(&dir.join("theme.conf")) || is_regular_file(&dir.join("Main.qml"))
-        }
         ComponentType::KWinSwitcher => {
             is_regular_file(&dir.join("metadata.json")) || is_directory(&dir.join("contents"))
         }
-        ComponentType::PlasmaWidget
+        ComponentType::SddmTheme
+        | ComponentType::PlasmaWidget
         | ComponentType::WallpaperPlugin
         | ComponentType::KWinEffect
         | ComponentType::KWinScript
@@ -1597,19 +1870,16 @@ fn find_index_theme_dirs(extract_dir: &Path) -> Vec<PathBuf> {
     find_all_in_dir(extract_dir, |d| is_regular_file(&d.join("index.theme")))
 }
 
-/// Locates the theme directory an icon or cursor theme's archive installs.
-///
-/// A multi-variant pack ships several theme dirs in one archive; the variant
-/// named like the component is the one it owns. With no same-named variant, a
-/// single-theme archive still installs as before, and several variants none of
-/// which match is an error rather than a guess.
-fn locate_index_theme_dir(
-    extract_dir: &Path,
+/// Picks the one theme folder an archive installs: the variant named like the
+/// installed folder when the archive holds several, a lone folder whatever its
+/// name, and an error naming the variants when several hold none of that name.
+fn pick_theme_dir(
+    themes: &[PathBuf],
     directory_name: &str,
+    none: impl FnOnce() -> ComponentFailure,
 ) -> Result<PathBuf, ComponentFailure> {
-    let themes = find_index_theme_dirs(extract_dir);
     if themes.is_empty() {
-        return Err(install_failure("no theme (index.theme) found in archive"));
+        return Err(none());
     }
     themes
         .iter()
@@ -1631,6 +1901,51 @@ fn locate_index_theme_dir(
                 variants.join(", ")
             ))
         })
+}
+
+/// Locates the theme directory an icon or cursor theme's archive installs.
+fn locate_index_theme_dir(
+    extract_dir: &Path,
+    directory_name: &str,
+) -> Result<PathBuf, ComponentFailure> {
+    pick_theme_dir(&find_index_theme_dirs(extract_dir), directory_name, || {
+        install_failure("no theme (index.theme) found in archive")
+    })
+}
+
+/// Whether `dir` is an SDDM theme folder: its `metadata.desktop` holds an
+/// `[SddmGreeterTheme]` section the parser accepts.
+fn is_sddm_theme_dir(dir: &Path) -> bool {
+    let path = dir.join("metadata.desktop");
+    if !is_regular_file(&path) || !metadata_size_ok(&path) {
+        return false;
+    }
+    freedesktop_entry_parser::parse_entry(&path)
+        .is_ok_and(|entry| entry.section(crate::checker::SDDM_SECTION).is_some())
+}
+
+fn find_sddm_theme_dirs(extract_dir: &Path) -> Vec<PathBuf> {
+    find_all_in_dir(extract_dir, is_sddm_theme_dir)
+}
+
+/// Locates the theme directory an SDDM theme's archive installs, searching as
+/// deep as an icon theme's archive does.
+fn locate_sddm_theme_dir(
+    extract_dir: &Path,
+    directory_name: &str,
+) -> Result<PathBuf, ComponentFailure> {
+    pick_theme_dir(
+        &find_sddm_theme_dirs(extract_dir),
+        directory_name,
+        no_sddm_theme,
+    )
+}
+
+fn no_sddm_theme() -> ComponentFailure {
+    install_failure(format!(
+        "no valid {} structure found in archive",
+        ComponentType::SddmTheme
+    ))
 }
 
 fn find_wallpaper_source(extract_dir: &Path) -> Option<PathBuf> {
@@ -1892,6 +2207,322 @@ fn pixel_size(image: &Path) -> Result<(imagesize::ImageSize, &'static str), Size
     Ok((size, extension))
 }
 
+// --- SDDM Theme Settings and Qt Version ---
+
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the path is store-controlled: Display prints a newline in it raw"
+)]
+fn settings_not_regular(path: &Path) -> ComponentFailure {
+    install_failure(format!(
+        "could not keep the login screen settings: {path:?} is not a regular file"
+    ))
+}
+
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the path is store-controlled: Display prints a newline in it raw"
+)]
+fn settings_io_error(path: &Path, error: &std::io::Error) -> ComponentFailure {
+    install_failure(format!(
+        "could not keep the login screen settings: {path:?}: {error}"
+    ))
+}
+
+/// Whether a stat mode names a regular file.
+fn mode_is_regular(mode: u32) -> bool {
+    mode & nix::libc::S_IFMT == nix::libc::S_IFREG
+}
+
+/// Reads the installed theme's `theme.conf.user`, refusing a path that is a
+/// symlink or no regular file and any read failure but absence. Absence means
+/// the theme has no settings file to keep.
+fn read_installed_theme_conf(installed_dir: &Path) -> Result<Option<Vec<u8>>, ComponentFailure> {
+    let path = installed_dir.join("theme.conf.user");
+    match fstatat(AT_FDCWD, &path, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(stat) if !mode_is_regular(stat.st_mode) => return Err(settings_not_regular(&path)),
+        Ok(_) => {}
+        Err(e) => {
+            let error = std::io::Error::from(e);
+            if crate::paths::absence(&error).is_some() {
+                return Ok(None);
+            }
+            return Err(settings_io_error(&path, &error));
+        }
+    }
+    let fd = match openat(
+        AT_FDCWD,
+        &path,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(e) => {
+            let error = std::io::Error::from(e);
+            if error.raw_os_error() == Some(nix::libc::ELOOP) {
+                return Err(settings_not_regular(&path));
+            }
+            if crate::paths::absence(&error).is_some() {
+                return Ok(None);
+            }
+            return Err(settings_io_error(&path, &error));
+        }
+    };
+    let mut file = std::fs::File::from(fd);
+    let metadata = file.metadata().map_err(|e| settings_io_error(&path, &e))?;
+    if !metadata.is_file() {
+        return Err(settings_not_regular(&path));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| settings_io_error(&path, &e))?;
+    Ok(Some(bytes))
+}
+
+/// The raw `background` value of a `theme.conf.user`'s `[General]` section.
+fn sddm_background_value(conf: &[u8]) -> Option<String> {
+    let content = String::from_utf8_lossy(conf);
+    let mut in_general = true;
+    let mut background = None;
+    for line in content.lines() {
+        // KDE takes a line for a header only where it opens with the bracket,
+        // so a stray `foo [x]` ends no section here.
+        let opens_with_bracket = line
+            .trim_start_matches([' ', '\t', '\u{feff}'])
+            .starts_with('[');
+        if opens_with_bracket && let Some(title) = sddm_header_title(line) {
+            in_general = title == "General";
+        } else if in_general && let Some(("background", value)) = sddm_key_value(line) {
+            background = Some(value.replace("\\\\", "\\"));
+        }
+    }
+    background
+}
+
+/// The relative path a `background` value names inside the theme folder, or
+/// `None` when the value names nothing to keep: after its blanks and double
+/// quotes are gone it is empty, absolute, a `file:` address or holds a `..`
+/// step.
+fn keepable_background_path(raw: &str) -> Option<PathBuf> {
+    let value = raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '"'));
+    if value.is_empty()
+        || value.as_bytes().contains(&0)
+        || value
+            .get(..5)
+            .is_some_and(|head| head.eq_ignore_ascii_case("file:"))
+    {
+        return None;
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut relative = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => relative.push(part),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    (!relative.as_os_str().is_empty()).then_some(relative)
+}
+
+/// Reads the picture a `background` value names inside the installed theme
+/// folder without following a symlink at any step. `None` when nothing there
+/// names a regular file: absent, a symlink, or anything but a regular file.
+fn read_installed_picture(
+    installed_dir: &Path,
+    relative: &Path,
+) -> Result<Option<Vec<u8>>, ComponentFailure> {
+    let shown = installed_dir.join(relative);
+    let components: Vec<&OsStr> = relative
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect();
+    let Some((last, parents)) = components.split_last() else {
+        return Ok(None);
+    };
+    let mut dir_fd = match openat(
+        AT_FDCWD,
+        installed_dir,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(e) => {
+            let error = std::io::Error::from(e);
+            if crate::paths::absence(&error).is_some() {
+                return Ok(None);
+            }
+            return Err(settings_io_error(&shown, &error));
+        }
+    };
+    for parent in parents {
+        match openat(
+            &dir_fd,
+            *parent,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => dir_fd = fd,
+            Err(e) => {
+                let error = std::io::Error::from(e);
+                if error.raw_os_error() == Some(nix::libc::ELOOP)
+                    || crate::paths::absence(&error).is_some()
+                {
+                    return Ok(None);
+                }
+                return Err(settings_io_error(&shown, &error));
+            }
+        }
+    }
+    match fstatat(&dir_fd, *last, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(stat) if !mode_is_regular(stat.st_mode) => return Ok(None),
+        Ok(_) => {}
+        Err(e) => {
+            let error = std::io::Error::from(e);
+            if crate::paths::absence(&error).is_some() {
+                return Ok(None);
+            }
+            return Err(settings_io_error(&shown, &error));
+        }
+    }
+    let fd = match openat(
+        &dir_fd,
+        *last,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(e) => {
+            let error = std::io::Error::from(e);
+            if error.raw_os_error() == Some(nix::libc::ELOOP)
+                || crate::paths::absence(&error).is_some()
+            {
+                return Ok(None);
+            }
+            return Err(settings_io_error(&shown, &error));
+        }
+    };
+    let mut file = std::fs::File::from(fd);
+    let metadata = file.metadata().map_err(|e| settings_io_error(&shown, &e))?;
+    let shared_and_private = metadata.nlink() > 1 && metadata.permissions().mode() & 0o004 == 0;
+    if !metadata.is_file() || shared_and_private {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| settings_io_error(&shown, &e))?;
+    Ok(Some(bytes))
+}
+
+/// Copies the kept picture into the new theme folder at `relative`, unless
+/// the package itself ships anything at that path or at one of its parents.
+fn copy_installed_picture(
+    new_theme_dir: &Path,
+    relative: &Path,
+    bytes: &[u8],
+) -> Result<(), ComponentFailure> {
+    let components: Vec<&OsStr> = relative
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect();
+    let Some((last, parents)) = components.split_last() else {
+        return Ok(());
+    };
+    let mut dir = new_theme_dir.to_path_buf();
+    for parent in parents {
+        let path = dir.join(*parent);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_dir() => dir = path,
+            Ok(_) => return Ok(()),
+            Err(e) if crate::paths::absence(&e).is_some() => {
+                fs::create_dir_all(&path)
+                    .map_err(|e| ComponentFailure::io(FailureKind::Install, &path, e))?;
+                dir = path;
+            }
+            Err(e) => return Err(ComponentFailure::io(FailureKind::Install, &path, e)),
+        }
+    }
+    let dest = dir.join(*last);
+    match fs::symlink_metadata(&dest) {
+        Ok(_) => return Ok(()),
+        Err(e) if crate::paths::absence(&e).is_some() => {}
+        Err(e) => return Err(ComponentFailure::io(FailureKind::Install, &dest, e)),
+    }
+    fs::write(&dest, bytes).map_err(|e| ComponentFailure::io(FailureKind::Install, &dest, e))?;
+    Ok(())
+}
+
+/// Puts the installed `theme.conf.user` bytes in the new theme folder in
+/// place of any the package ships.
+fn write_installed_theme_conf(new_theme_dir: &Path, bytes: &[u8]) -> Result<(), ComponentFailure> {
+    let dest = new_theme_dir.join("theme.conf.user");
+    match fs::symlink_metadata(&dest) {
+        Ok(metadata) if metadata.file_type().is_dir() => {
+            fs::remove_dir_all(&dest)
+                .map_err(|e| ComponentFailure::io(FailureKind::Install, &dest, e))?;
+        }
+        Ok(_) => {
+            fs::remove_file(&dest)
+                .map_err(|e| ComponentFailure::io(FailureKind::Install, &dest, e))?;
+        }
+        Err(e) if crate::paths::absence(&e).is_some() => {}
+        Err(e) => return Err(ComponentFailure::io(FailureKind::Install, &dest, e)),
+    }
+    fs::write(&dest, bytes).map_err(|e| ComponentFailure::io(FailureKind::Install, &dest, e))?;
+    Ok(())
+}
+
+/// Keeps the installed login screen settings in the new theme folder before
+/// it takes the installed theme's place: its `theme.conf.user` byte for byte,
+/// and the `background` picture it names inside the theme folder when the
+/// package has nothing at that path.
+fn keep_sddm_settings(new_theme_dir: &Path, installed_dir: &Path) -> Result<(), ComponentFailure> {
+    let Some(conf) = read_installed_theme_conf(installed_dir)? else {
+        return Ok(());
+    };
+    if let Some(background) = sddm_background_value(&conf)
+        && let Some(relative) = keepable_background_path(&background)
+        && let Some(bytes) = read_installed_picture(installed_dir, &relative)?
+    {
+        copy_installed_picture(new_theme_dir, &relative, &bytes)?;
+    }
+    write_installed_theme_conf(new_theme_dir, &conf)
+}
+
+/// The Qt major version a theme's `metadata.desktop` reads as: a missing or
+/// non-numeric `QtVersion` counts as 5.
+fn sddm_qt_version(theme_dir: &Path) -> u32 {
+    sddm_metadata_value(theme_dir, "QtVersion")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(5)
+}
+
+/// Refuses a package made for an older Qt version than the installed theme.
+fn refuse_older_sddm_qt_version(
+    package_dir: &Path,
+    installed_dir: &Path,
+) -> Result<(), ComponentFailure> {
+    let package_qt = sddm_qt_version(package_dir);
+    let installed_qt = sddm_qt_version(installed_dir);
+    if package_qt < installed_qt {
+        return Err(install_failure(format!(
+            "package is made for Qt {package_qt}, the installed theme for Qt {installed_qt}"
+        )));
+    }
+    Ok(())
+}
+
 // --- Direct Installation Methods ---
 
 /// The file or directory a direct install copies into the component's path,
@@ -1918,10 +2549,14 @@ pub(super) enum DirectSource {
 /// so its failure takes no backup and restores nothing. The one caller that
 /// can fail here after a slot is taken is the fallback of a type whose
 /// `kpackagetool6` install failed: the tool may have written the component by
-/// then, so a package its fallback installs is never refused up front.
+/// then, so a package its fallback installs is never refused up front. An
+/// SDDM theme's folder gets its section's new `Version` line here and its kept
+/// settings from [`keep_login_settings`], so the installed tree takes no write
+/// after the swap.
 pub(super) fn resolve_direct_source(
     extract_dir: &Path,
     component: &InstalledComponent,
+    new_version: &str,
 ) -> Result<DirectSource, ComponentFailure> {
     match component.component_type {
         ComponentType::ColorScheme => locate_color_scheme_file(extract_dir)
@@ -1936,8 +2571,7 @@ pub(super) fn resolve_direct_source(
         ComponentType::AuroraeDecoration
         | ComponentType::GlobalTheme
         | ComponentType::PlasmaStyle
-        | ComponentType::SplashScreen
-        | ComponentType::SddmTheme => {
+        | ComponentType::SplashScreen => {
             find_component_root_in_archive(extract_dir, component.component_type)
                 .map(|source| DirectSource::ThemeDir {
                     source,
@@ -1950,6 +2584,23 @@ pub(super) fn resolve_direct_source(
                     ))
                 })
         }
+        ComponentType::SddmTheme => {
+            let source = locate_sddm_theme_dir(extract_dir, &component.directory_name)?;
+            refuse_older_sddm_qt_version(&source, &component.path)?;
+            patch_sddm_metadata_desktop(&source.join("metadata.desktop"), new_version)?;
+            // The verification after the swap would read this same value: a
+            // version that does not read back (one holding a line break, a
+            // file it pushes over the metadata cap) is refused while the
+            // installed theme is still in place.
+            let read_back = sddm_metadata_value(&source, "Version").unwrap_or_default();
+            if normalize_version(&read_back) != normalize_version(new_version) {
+                return Err(no_sddm_theme());
+            }
+            Ok(DirectSource::ThemeDir {
+                source,
+                component_type: component.component_type,
+            })
+        }
         ComponentType::PlasmaWidget
         | ComponentType::WallpaperPlugin
         | ComponentType::KWinEffect
@@ -1960,6 +2611,35 @@ pub(super) fn resolve_direct_source(
             component.component_type
         ))),
     }
+}
+
+/// Puts the installed login screen settings into an SDDM theme's new folder.
+/// Read under the install slot, so a change made while the theme waited for
+/// its turn is kept; any other source is left as it is.
+pub(super) fn keep_login_settings(
+    source: &DirectSource,
+    component: &InstalledComponent,
+) -> Result<(), ComponentFailure> {
+    let DirectSource::ThemeDir {
+        source,
+        component_type: ComponentType::SddmTheme,
+    } = source
+    else {
+        return Ok(());
+    };
+    keep_sddm_settings(source, &component.path)?;
+    if component.is_system {
+        normalize_unpacked_permissions(source)?;
+    }
+    Ok(())
+}
+
+/// Whether a component of `component_type` at `component` is an SDDM theme
+/// whose folder is whole. One swap replaces it, so a killed install leaves the
+/// old theme or the new one there, each with the settings, and a restore would
+/// only undo later changes.
+pub(super) fn is_whole_sddm_theme(component: &Path, component_type: ComponentType) -> bool {
+    component_type == ComponentType::SddmTheme && is_sddm_theme_dir(component)
 }
 
 /// Installs what [`resolve_direct_source`] resolved, using direct file
@@ -2041,6 +2721,65 @@ pub(super) fn install_raw_file(
     atomic_install_file(downloaded, dest)?;
     log::debug!(target: "install", "copied raw file to {dest:?}");
     Ok(())
+}
+
+/// The permission bits a `--system` install gives an unpacked entry:
+/// directories and files with an execute bit 0755, other regular files 0644,
+/// and nothing for a link or any other entry.
+fn install_entry_mode(metadata: &fs::Metadata) -> Option<u32> {
+    if metadata.is_dir() {
+        Some(0o755)
+    } else if metadata.is_file() {
+        Some(if metadata.permissions().mode() & 0o111 != 0 {
+            0o755
+        } else {
+            0o644
+        })
+    } else {
+        None
+    }
+}
+
+/// Gives everything a `--system` download unpacked the permissions a system
+/// component installs with, whatever the archive or the run's umask left:
+/// directories and executable files 0755, other regular files 0644, links
+/// untouched and no setuid, setgid or sticky bit. A directory's mode is set
+/// before its entries are read, so one that arrived with no permissions is
+/// still walked.
+pub(super) fn normalize_unpacked_permissions(root: &Path) -> Result<(), ComponentFailure> {
+    let metadata = fs::symlink_metadata(root)
+        .map_err(|e| ComponentFailure::io(FailureKind::Install, root, e))?;
+    let Some(mode) = install_entry_mode(&metadata) else {
+        return Ok(());
+    };
+    set_install_mode(root, mode)?;
+    if !metadata.file_type().is_dir() {
+        return Ok(());
+    }
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let entries =
+            fs::read_dir(&dir).map_err(|e| ComponentFailure::io(FailureKind::Install, &dir, e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| ComponentFailure::io(FailureKind::Install, &dir, e))?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)
+                .map_err(|e| ComponentFailure::io(FailureKind::Install, &path, e))?;
+            let Some(mode) = install_entry_mode(&metadata) else {
+                continue;
+            };
+            set_install_mode(&path, mode)?;
+            if metadata.file_type().is_dir() {
+                pending.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn set_install_mode(path: &Path, mode: u32) -> Result<(), ComponentFailure> {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|e| ComponentFailure::io(FailureKind::Install, path, e))
 }
 
 #[cfg(test)]
@@ -3506,5 +4245,940 @@ exec sleep 30
                 package.join("metadata.json").display()
             )
         );
+    }
+
+    fn relative_files(root: &Path) -> Vec<String> {
+        fn walk(dir: &Path, base: &Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let relative = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                if entry.file_type().unwrap().is_dir() {
+                    walk(&path, base, out);
+                } else {
+                    out.push(relative);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(root, root, &mut files);
+        files.sort();
+        files
+    }
+
+    fn write_sddm_desktop(dir: &Path, body: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("metadata.desktop"), body).unwrap();
+    }
+
+    /// Patching an SDDM theme's `metadata.desktop` changes only the `Version`
+    /// line inside `[SddmGreeterTheme]`, keeps every other byte (CRLF, comments
+    /// and other sections' `Version` lines included) and adds the line inside
+    /// the section where it has none.
+    #[test]
+    fn patching_an_sddm_metadata_desktop_changes_only_the_section_version_line() {
+        let cases: [(&str, &str, &str); 8] = [
+            (
+                "spaced key and CRLF",
+                "[SddmGreeterTheme]\r\nName=X\r\nVersion = 0.1 \r\nAuthor=Y\r\n",
+                "[SddmGreeterTheme]\r\nName=X\r\nVersion=2.0\r\nAuthor=Y\r\n",
+            ),
+            (
+                "other sections keep their version",
+                "[Other]\nVersion=9\n[SddmGreeterTheme]\nName=X\nVersion=0.1\n[Second]\nVersion=8\n",
+                "[Other]\nVersion=9\n[SddmGreeterTheme]\nName=X\nVersion=2.0\n[Second]\nVersion=8\n",
+            ),
+            (
+                "section without version before another section",
+                "[SddmGreeterTheme]\nName=X\n[Other]\nVersion=9\n",
+                "[SddmGreeterTheme]\nName=X\nVersion=2.0\n[Other]\nVersion=9\n",
+            ),
+            (
+                "section without version at CRLF EOF",
+                "[SddmGreeterTheme]\r\nName=X\r\n",
+                "[SddmGreeterTheme]\r\nName=X\r\nVersion=2.0\r\n",
+            ),
+            (
+                "comment inside the section",
+                "# header comment\n[SddmGreeterTheme]\n; Version=7\nName=X\n",
+                "# header comment\n[SddmGreeterTheme]\n; Version=7\nName=X\nVersion=2.0\n",
+            ),
+            (
+                "byte order mark before the header",
+                "\u{feff}[SddmGreeterTheme]\nName=X\nVersion=0.1\n",
+                "\u{feff}[SddmGreeterTheme]\nName=X\nVersion=2.0\n",
+            ),
+            (
+                "comment after the header",
+                "[SddmGreeterTheme] # login theme\nName=X\nVersion=0.1\n",
+                "[SddmGreeterTheme] # login theme\nName=X\nVersion=2.0\n",
+            ),
+            (
+                "no trailing newline",
+                "[SddmGreeterTheme]\nName=X",
+                "[SddmGreeterTheme]\nName=X\nVersion=2.0",
+            ),
+        ];
+
+        for (name, content, expected) in cases {
+            assert_eq!(
+                patch_sddm_version_content(content, "2.0").as_deref(),
+                Some(expected),
+                "{name}"
+            );
+        }
+    }
+
+    /// A theme folder is recognized by its `[SddmGreeterTheme]` section, as
+    /// deep as an icon theme's folder; several folders install the one named
+    /// like the installed folder, and an archive without one draws today's
+    /// refusal.
+    #[test]
+    fn locate_sddm_theme_dir_recognizes_theme_folders_by_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let dawn = dir.path().join("dawn");
+        write_sddm_desktop(&dawn, "[SddmGreeterTheme]\nName=Dawn\nVersion=4\n");
+        assert_eq!(locate_sddm_theme_dir(dir.path(), "dawn").unwrap(), dawn);
+
+        let diamond_root = tempfile::tempdir().unwrap();
+        let diamond = diamond_root.path().join("sddm/Diamond5.SDDM");
+        write_sddm_desktop(&diamond, "[SddmGreeterTheme]\nName=Diamond5\n");
+        assert_eq!(
+            locate_sddm_theme_dir(diamond_root.path(), "Diamond5.SDDM").unwrap(),
+            diamond
+        );
+
+        let willow_root = tempfile::tempdir().unwrap();
+        let willow = willow_root.path().join("WillowLightSDDM");
+        write_sddm_desktop(&willow, "[SddmGreeterTheme]\nName=Willow Light\n");
+        let nested = willow.join("Nested");
+        write_sddm_desktop(&nested, "[Desktop Entry]\nName=Nested\n");
+        assert_eq!(
+            locate_sddm_theme_dir(willow_root.path(), "WillowLightSDDM").unwrap(),
+            willow
+        );
+
+        let ocean_root = tempfile::tempdir().unwrap();
+        let ocean = ocean_root.path().join("Ocean");
+        write_sddm_desktop(&ocean, "[SddmGreeterTheme]\nName=Ocean\n");
+        let ocean_p6 = ocean_root.path().join("Ocean-P6");
+        write_sddm_desktop(&ocean_p6, "[SddmGreeterTheme]\nName=Ocean-P6\n");
+        assert_eq!(
+            locate_sddm_theme_dir(ocean_root.path(), "Ocean-P6").unwrap(),
+            ocean_p6
+        );
+        let refusal = locate_sddm_theme_dir(ocean_root.path(), "Mine").unwrap_err();
+        assert_eq!(
+            refusal.message,
+            "archive holds several themes (\"Ocean\", \"Ocean-P6\") and none is named \"Mine\""
+        );
+
+        let none_root = tempfile::tempdir().unwrap();
+        let plain = none_root.path().join("Plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(
+            plain.join("metadata.desktop"),
+            "[Desktop Entry]\nName=Not A Theme\n",
+        )
+        .unwrap();
+        let json_only = none_root.path().join("JsonOnly");
+        std::fs::create_dir_all(&json_only).unwrap();
+        std::fs::write(
+            json_only.join("metadata.json"),
+            r#"{"KPlugin":{"Name":"No"}}"#,
+        )
+        .unwrap();
+        let no_key = none_root.path().join("NoKey");
+        std::fs::create_dir_all(&no_key).unwrap();
+        std::fs::write(no_key.join("metadata.desktop"), "[SddmGreeterTheme]\n").unwrap();
+        let refusal = locate_sddm_theme_dir(none_root.path(), "Plain").unwrap_err();
+        assert_eq!(
+            refusal.message,
+            "no valid SDDM Theme structure found in archive"
+        );
+    }
+
+    /// The Qt refusal compares the package's `QtVersion` with the installed
+    /// theme's, reading both from `metadata.desktop` alone, trimming values
+    /// and counting a missing or non-numeric one as 5.
+    #[test]
+    fn refuse_older_sddm_qt_version_compares_trims_and_defaults_to_5() {
+        let cases: [(&str, Option<&str>, Option<&str>, bool); 7] = [
+            ("lower", Some("6"), Some("5"), true),
+            ("missing counts as 5", Some("6"), None, true),
+            ("abc counts as 5", Some("6"), Some("abc"), true),
+            ("trimmed values", Some(" 6 "), Some("5\r"), true),
+            ("both marked 6", Some("6"), Some("6"), false),
+            ("unmarked installed to 6", None, Some("6"), false),
+            ("5 to 6", Some("5"), Some("6"), false),
+        ];
+
+        for (name, installed, package, refused) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let installed_dir = dir.path().join("installed");
+            let package_dir = dir.path().join("package");
+            let body = |value: Option<&str>| match value {
+                Some(value) => format!("[SddmGreeterTheme]\nQtVersion={value}\n"),
+                None => "[SddmGreeterTheme]\nName=Theme\n".to_string(),
+            };
+            write_sddm_desktop(&installed_dir, &body(installed));
+            write_sddm_desktop(&package_dir, &body(package));
+            std::fs::write(
+                package_dir.join("metadata.json"),
+                r#"{"KPlugin":{"Version":"9","QtVersion":"9"}}"#,
+            )
+            .unwrap();
+
+            match refuse_older_sddm_qt_version(&package_dir, &installed_dir) {
+                Err(refusal) => {
+                    assert!(refused, "{name} was refused: {}", refusal.message);
+                    assert_eq!(refusal.kind, FailureKind::Install, "{name}");
+                    assert_eq!(
+                        refusal.message, "package is made for Qt 5, the installed theme for Qt 6",
+                        "{name}"
+                    );
+                }
+                Ok(()) => assert!(!refused, "{name} was accepted"),
+            }
+        }
+    }
+
+    /// The installed `theme.conf.user` and the picture its `background` names
+    /// inside the theme folder land in the new tree byte for byte; a package
+    /// file at the same path, or at a parent of it, wins.
+    #[test]
+    fn keep_sddm_settings_copies_conf_and_picture_and_package_files_win() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("installed");
+        std::fs::create_dir_all(installed.join("art")).unwrap();
+        let conf = b"[General]\r\nbackground=\"art/mine.png\"\r\nshowClock=true\r\n";
+        std::fs::write(installed.join("theme.conf.user"), conf).unwrap();
+        std::fs::write(installed.join("art/mine.png"), b"mine-png").unwrap();
+        let new = dir.path().join("new");
+        std::fs::create_dir_all(new.join("art")).unwrap();
+        std::fs::write(
+            new.join("theme.conf.user"),
+            b"[General]\nbackground=default.jpg\n",
+        )
+        .unwrap();
+        std::fs::write(new.join("default.jpg"), b"default-jpg").unwrap();
+        std::fs::write(new.join("art/mine.png"), b"package-png").unwrap();
+
+        keep_sddm_settings(&new, &installed).unwrap();
+
+        assert_eq!(std::fs::read(new.join("theme.conf.user")).unwrap(), conf);
+        assert_eq!(
+            std::fs::read(new.join("art/mine.png")).unwrap(),
+            b"package-png"
+        );
+        assert_eq!(
+            std::fs::read(new.join("default.jpg")).unwrap(),
+            b"default-jpg"
+        );
+
+        // A package file where the picture's folder would go blocks the copy
+        // without failing the update.
+        let blocked_root = tempfile::tempdir().unwrap();
+        let blocked_installed = blocked_root.path().join("installed");
+        std::fs::create_dir_all(blocked_installed.join("art")).unwrap();
+        let conf_bytes = b"[General]\nbackground=art/mine.png\n";
+        std::fs::write(blocked_installed.join("theme.conf.user"), conf_bytes).unwrap();
+        std::fs::write(blocked_installed.join("art/mine.png"), b"mine-png").unwrap();
+        let blocked_new = blocked_root.path().join("new");
+        std::fs::create_dir_all(&blocked_new).unwrap();
+        std::fs::write(blocked_new.join("art"), b"package-file").unwrap();
+
+        keep_sddm_settings(&blocked_new, &blocked_installed).unwrap();
+
+        assert_eq!(
+            std::fs::read(blocked_new.join("theme.conf.user")).unwrap(),
+            conf_bytes
+        );
+        assert_eq!(
+            std::fs::read(blocked_new.join("art")).unwrap(),
+            b"package-file"
+        );
+        assert!(!blocked_new.join("art/mine.png").exists());
+
+        // A package with no theme.conf.user and no copy of the picture gets
+        // the installed settings and picture whole.
+        let copy_root = tempfile::tempdir().unwrap();
+        let copy_installed = copy_root.path().join("installed");
+        std::fs::create_dir_all(&copy_installed).unwrap();
+        let copy_conf = b"[General]\nbackground=mine.png\n";
+        std::fs::write(copy_installed.join("theme.conf.user"), copy_conf).unwrap();
+        std::fs::write(copy_installed.join("mine.png"), b"mine-png").unwrap();
+        let copy_new = copy_root.path().join("new");
+        std::fs::create_dir_all(&copy_new).unwrap();
+        std::fs::write(copy_new.join("default.jpg"), b"default-jpg").unwrap();
+
+        keep_sddm_settings(&copy_new, &copy_installed).unwrap();
+
+        assert_eq!(
+            std::fs::read(copy_new.join("theme.conf.user")).unwrap(),
+            copy_conf
+        );
+        assert_eq!(
+            std::fs::read(copy_new.join("mine.png")).unwrap(),
+            b"mine-png"
+        );
+        assert_eq!(
+            std::fs::read(copy_new.join("default.jpg")).unwrap(),
+            b"default-jpg"
+        );
+
+        // A theme without theme.conf.user keeps the package's.
+        let none_root = tempfile::tempdir().unwrap();
+        let none_installed = none_root.path().join("installed");
+        std::fs::create_dir_all(&none_installed).unwrap();
+        let none_new = none_root.path().join("new");
+        std::fs::create_dir_all(&none_new).unwrap();
+        std::fs::write(none_new.join("theme.conf.user"), b"package-conf").unwrap();
+
+        keep_sddm_settings(&none_new, &none_installed).unwrap();
+
+        assert_eq!(
+            std::fs::read(none_new.join("theme.conf.user")).unwrap(),
+            b"package-conf"
+        );
+
+        // A package whose theme.conf.user is a link to its own theme.conf
+        // gets its theme.conf.user unlinked before the installed bytes land,
+        // so the linked theme.conf keeps its bytes.
+        let link_root = tempfile::tempdir().unwrap();
+        let link_installed = link_root.path().join("installed");
+        std::fs::create_dir_all(&link_installed).unwrap();
+        let link_conf = b"[General]\nbackground=mine.png\n";
+        std::fs::write(link_installed.join("theme.conf.user"), link_conf).unwrap();
+        let link_new = link_root.path().join("new");
+        std::fs::create_dir_all(&link_new).unwrap();
+        std::fs::write(link_new.join("theme.conf"), b"[General]\n").unwrap();
+        std::os::unix::fs::symlink("theme.conf", link_new.join("theme.conf.user")).unwrap();
+
+        keep_sddm_settings(&link_new, &link_installed).unwrap();
+
+        assert_eq!(
+            std::fs::read(link_new.join("theme.conf.user")).unwrap(),
+            link_conf
+        );
+        assert_eq!(
+            std::fs::read(link_new.join("theme.conf")).unwrap(),
+            b"[General]\n"
+        );
+    }
+
+    /// A `background` value is read from raw `theme.conf.user` bytes the way
+    /// KDE and hand edits write them: a line without `=`, a file with no
+    /// `[General]` header, an empty section at the end, a Latin-1 byte and a
+    /// doubled backslash still name the picture; nothing outside `[General]`
+    /// names one.
+    #[test]
+    fn sddm_background_value_reads_what_kde_and_hand_edits_write() {
+        let cases: [(&[u8], Option<&str>); 7] = [
+            (b"[General]\nshowClock\nbackground=a.png\n", Some("a.png")),
+            (b"[General]\nfoo [x]\nbackground=a.png\n", Some("a.png")),
+            (b"background=a.png\n", Some("a.png")),
+            (b"[General]\nbackground=a.png\n\n[Empty]\n", Some("a.png")),
+            (
+                b"[General]\nauthor=J\xf6rg\nbackground=a.png\n",
+                Some("a.png"),
+            ),
+            (
+                b"[General]\nbackground=back\\\\slash.png\n",
+                Some("back\\slash.png"),
+            ),
+            (b"[Other]\nbackground=x.png\n", None),
+        ];
+        for (conf, expected) in cases {
+            assert_eq!(
+                sddm_background_value(conf).as_deref(),
+                expected,
+                "{:?}",
+                String::from_utf8_lossy(conf)
+            );
+        }
+    }
+
+    /// A `background` value that names nothing inside the installed theme
+    /// folder copies nothing and lets the update go on, without reading a
+    /// file outside the folder and without hanging on a FIFO.
+    #[test]
+    fn keep_sddm_settings_skips_outside_or_irregular_backgrounds() {
+        let base = tempfile::tempdir().unwrap();
+        let outside_secret = base.path().join("secret-outside.txt");
+        std::fs::write(&outside_secret, b"SECRET-BYTES").unwrap();
+        let values = [
+            outside_secret.to_string_lossy().into_owned(),
+            format!("\"{}\"", outside_secret.display()),
+            "../secret-outside.txt".to_string(),
+            format!("file://{}", outside_secret.display()),
+            "link.png".to_string(),
+            "linkdir/secret.png".to_string(),
+            "\"linkdir/secret.png\"".to_string(),
+            String::new(),
+            "missing.png".to_string(),
+            "folder".to_string(),
+            "fifo".to_string(),
+        ];
+
+        for (index, value) in values.iter().enumerate() {
+            let case_root = base.path().join(format!("case-{index}"));
+            std::fs::create_dir_all(case_root.join("outside-dir")).unwrap();
+            std::fs::write(case_root.join("secret-outside.txt"), b"SECRET-BYTES").unwrap();
+            std::fs::write(case_root.join("outside-dir/secret.png"), b"SECRET-BYTES").unwrap();
+            let installed = case_root.join("installed");
+            std::fs::create_dir_all(&installed).unwrap();
+            let conf = format!("[General]\nbackground={value}\n");
+            std::fs::write(installed.join("theme.conf.user"), &conf).unwrap();
+            std::os::unix::fs::symlink("../secret-outside.txt", installed.join("link.png"))
+                .unwrap();
+            std::os::unix::fs::symlink("../outside-dir", installed.join("linkdir")).unwrap();
+            std::fs::create_dir_all(installed.join("folder")).unwrap();
+            mkfifo(&installed.join("fifo"));
+            let new = case_root.join("new");
+            std::fs::create_dir_all(&new).unwrap();
+            std::fs::write(new.join("pkg.txt"), b"package").unwrap();
+
+            keep_sddm_settings(&new, &installed).unwrap();
+
+            assert_eq!(
+                std::fs::read(new.join("theme.conf.user")).unwrap(),
+                conf.as_bytes(),
+                "{value:?}"
+            );
+            assert_eq!(
+                relative_files(&new),
+                ["pkg.txt", "theme.conf.user"],
+                "{value:?}"
+            );
+            for file in relative_files(&new) {
+                let bytes = std::fs::read(new.join(&file)).unwrap();
+                assert!(
+                    !bytes
+                        .windows(b"SECRET-BYTES".len())
+                        .any(|w| w == b"SECRET-BYTES"),
+                    "the secret's bytes reached {file} for {value:?}"
+                );
+            }
+        }
+    }
+
+    /// Settings that are there and cannot be kept fail with the settings line
+    /// before the new tree is written.
+    #[test]
+    fn keep_sddm_settings_refuses_settings_it_cannot_keep() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("installed");
+        let new = dir.path().join("new");
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        let conf_path = installed.join("theme.conf.user");
+
+        std::fs::write(dir.path().join("real-conf"), b"[General]\n").unwrap();
+        std::os::unix::fs::symlink("../real-conf", &conf_path).unwrap();
+        let refusal = keep_sddm_settings(&new, &installed).unwrap_err();
+        assert_eq!(refusal.kind, FailureKind::Install);
+        assert_eq!(
+            refusal.message,
+            format!(
+                "could not keep the login screen settings: {conf_path:?} is not a regular file"
+            )
+        );
+        assert_eq!(relative_files(&new), Vec::<String>::new());
+        std::fs::remove_file(&conf_path).unwrap();
+
+        mkfifo(&conf_path);
+        let refusal = keep_sddm_settings(&new, &installed).unwrap_err();
+        assert_eq!(
+            refusal.message,
+            format!(
+                "could not keep the login screen settings: {conf_path:?} is not a regular file"
+            )
+        );
+        std::fs::remove_file(&conf_path).unwrap();
+        assert_eq!(relative_files(&new), Vec::<String>::new());
+
+        if !nix::unistd::Uid::effective().is_root() {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            std::fs::write(&conf_path, b"[General]\n").unwrap();
+            std::fs::set_permissions(&conf_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let refusal = keep_sddm_settings(&new, &installed).unwrap_err();
+            assert!(
+                refusal.message.starts_with(&format!(
+                    "could not keep the login screen settings: {conf_path:?}: "
+                )),
+                "{}",
+                refusal.message
+            );
+            assert!(
+                refusal.message.contains("Permission denied"),
+                "{}",
+                refusal.message
+            );
+            std::fs::set_permissions(&conf_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+            std::fs::write(&conf_path, b"[General]\nbackground=mine.png\n").unwrap();
+            let picture = installed.join("mine.png");
+            std::fs::write(&picture, b"picture").unwrap();
+            std::fs::set_permissions(&picture, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let refusal = keep_sddm_settings(&new, &installed).unwrap_err();
+            assert!(
+                refusal.message.starts_with(&format!(
+                    "could not keep the login screen settings: {picture:?}: "
+                )),
+                "{}",
+                refusal.message
+            );
+            assert!(
+                refusal.message.contains("Permission denied"),
+                "{}",
+                refusal.message
+            );
+            assert_eq!(relative_files(&new), Vec::<String>::new());
+        }
+    }
+
+    /// Resolving an SDDM archive builds the new theme tree with its kept
+    /// settings and its section's new `Version` already in it, leaves a
+    /// `metadata.json` beside it untouched, and a settings refusal leaves that
+    /// tree as the package shipped it.
+    #[test]
+    fn resolve_direct_source_keeps_sddm_settings_and_version_in_the_returned_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("installed");
+        std::fs::create_dir_all(&installed).unwrap();
+        let conf = b"[General]\nbackground=mine.png\n";
+        std::fs::write(installed.join("theme.conf.user"), conf).unwrap();
+        std::fs::write(installed.join("mine.png"), b"mine-png").unwrap();
+        let extract = dir.path().join("extract");
+        let package = extract.join("ThemeA");
+        write_sddm_desktop(&package, "[SddmGreeterTheme]\nName=ThemeA\nVersion=0.1\n");
+        std::fs::write(package.join("theme.conf.user"), b"package-conf").unwrap();
+        std::fs::write(package.join("default.jpg"), b"default-jpg").unwrap();
+        let package_json = r#"{"KPlugin":{"Name":"Json","Version":"0.1"}}"#;
+        std::fs::write(package.join("metadata.json"), package_json).unwrap();
+        let component = theme_component(&installed, "ThemeA", ComponentType::SddmTheme);
+
+        let resolved = resolve_direct_source(&extract, &component, "2.0").unwrap();
+        keep_login_settings(&resolved, &component).unwrap();
+        let DirectSource::ThemeDir { source, .. } = resolved else {
+            panic!("an SDDM theme did not resolve to a theme directory");
+        };
+
+        assert_eq!(source, package);
+        assert_eq!(std::fs::read(source.join("theme.conf.user")).unwrap(), conf);
+        assert_eq!(std::fs::read(source.join("mine.png")).unwrap(), b"mine-png");
+        assert_eq!(
+            std::fs::read(source.join("default.jpg")).unwrap(),
+            b"default-jpg"
+        );
+        assert_eq!(
+            std::fs::read_to_string(source.join("metadata.desktop")).unwrap(),
+            "[SddmGreeterTheme]\nName=ThemeA\nVersion=2.0\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(source.join("metadata.json")).unwrap(),
+            package_json
+        );
+
+        let bad_installed = dir.path().join("bad-installed");
+        std::fs::create_dir_all(&bad_installed).unwrap();
+        write_sddm_desktop(
+            &bad_installed,
+            "[SddmGreeterTheme]\nName=ThemeA\nVersion=0.1\n",
+        );
+        std::os::unix::fs::symlink("../real-conf", bad_installed.join("theme.conf.user")).unwrap();
+        let extract_bad = dir.path().join("extract-bad");
+        let package_bad = extract_bad.join("ThemeA");
+        write_sddm_desktop(
+            &package_bad,
+            "[SddmGreeterTheme]\nName=ThemeA\nVersion=0.1\n",
+        );
+        std::fs::write(package_bad.join("theme.conf.user"), b"package-conf").unwrap();
+        let bad_component = theme_component(&bad_installed, "ThemeA", ComponentType::SddmTheme);
+
+        let resolved = resolve_direct_source(&extract_bad, &bad_component, "2.0").unwrap();
+        let refusal = keep_login_settings(&resolved, &bad_component).unwrap_err();
+
+        assert!(
+            refusal
+                .message
+                .starts_with("could not keep the login screen settings: "),
+            "{}",
+            refusal.message
+        );
+        assert_eq!(
+            std::fs::read(package_bad.join("theme.conf.user")).unwrap(),
+            b"package-conf"
+        );
+        assert_eq!(
+            std::fs::read_to_string(package_bad.join("metadata.desktop")).unwrap(),
+            "[SddmGreeterTheme]\nName=ThemeA\nVersion=2.0\n"
+        );
+    }
+
+    /// Kept login settings in a `--system` theme folder get the system
+    /// permissions like the rest of the unpacked tree, so a theme folder and
+    /// the settings written into it under a strict umask are readable by
+    /// everybody and writable by root alone.
+    #[test]
+    fn keep_login_settings_gives_a_system_theme_folder_install_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("installed");
+        std::fs::create_dir_all(&installed).unwrap();
+        let conf = b"[General]\nbackground=mine.png\n";
+        std::fs::write(installed.join("theme.conf.user"), conf).unwrap();
+        std::fs::write(installed.join("mine.png"), b"mine-png").unwrap();
+        let new = dir.path().join("new");
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("pkg.txt"), b"pkg").unwrap();
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(new.join("pkg.txt"), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        let mut component = theme_component(&installed, "ThemeA", ComponentType::SddmTheme);
+        component.is_system = true;
+        let source = DirectSource::ThemeDir {
+            source: new.clone(),
+            component_type: ComponentType::SddmTheme,
+        };
+
+        keep_login_settings(&source, &component).unwrap();
+
+        let mode = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        assert_eq!(mode(&new), 0o755);
+        assert_eq!(mode(&new.join("pkg.txt")), 0o644);
+        assert_eq!(mode(&new.join("theme.conf.user")), 0o644);
+        assert_eq!(mode(&new.join("mine.png")), 0o644);
+    }
+
+    /// An interrupted SDDM theme whose folder is missing or holds no section
+    /// is named by its swapped-out tree's section `Name` without a warning of
+    /// its own; every other component type keeps the folder name the record
+    /// carries, and a theme with no metadata falls back to its folder name.
+    #[test]
+    fn an_interrupted_sddm_theme_is_named_from_its_section_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("FolderX");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("metadata.desktop"), "").unwrap();
+        let old = dir.path().join(".FolderX.plasmoid-updater-old");
+        write_sddm_desktop(
+            &old,
+            "[SddmGreeterTheme]\nName=Section Name \r\nVersion=0.1\n",
+        );
+        std::fs::write(
+            old.join("metadata.json"),
+            r#"{"KPlugin":{"Name":"Json Name"}}"#,
+        )
+        .unwrap();
+        let mut name = String::new();
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            name = interrupted_component_name_for(&dest, ComponentType::SddmTheme);
+        });
+        assert_eq!(name, "Section Name");
+        assert!(lines.is_empty(), "{lines:?}");
+        assert_eq!(
+            stranded_display_name(&old, "folder", ComponentType::SddmTheme),
+            "Section Name"
+        );
+        assert_eq!(
+            component_type_for_dir(&ComponentType::SddmTheme.system_path()),
+            ComponentType::SddmTheme
+        );
+
+        let no_metadata = dir.path().join("FolderZ");
+        let bare_old = dir.path().join(".FolderZ.plasmoid-updater-old");
+        std::fs::create_dir_all(&bare_old).unwrap();
+        assert_eq!(
+            interrupted_component_name_for(&no_metadata, ComponentType::SddmTheme),
+            "FolderZ"
+        );
+        assert_eq!(
+            stranded_display_name(&bare_old, "FolderZ", ComponentType::SddmTheme),
+            "FolderZ"
+        );
+        let broken = dir.path().join("Broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("metadata.desktop"), "[SddmGreeterTheme]\n").unwrap();
+        let mut stranded = String::new();
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            stranded = stranded_display_name(&broken, "Broken", ComponentType::SddmTheme);
+        });
+        assert_eq!(stranded, "Broken");
+        assert!(lines.is_empty(), "{lines:?}");
+
+        let widget_missing = dir.path().join("FolderY");
+        let widget_old = dir.path().join(".FolderY.plasmoid-updater-old");
+        write_sddm_desktop(&widget_old, "[Desktop Entry]\nName=Widget Name\n");
+        assert_eq!(
+            interrupted_component_name_for(&widget_missing, ComponentType::PlasmaWidget),
+            "FolderY"
+        );
+    }
+
+    /// A hard-linked picture that others cannot read is not kept, while a
+    /// hard-linked one they can read is; a plain private file is kept as the
+    /// installed picture the user chose.
+    #[test]
+    fn a_hard_linked_private_picture_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (installed, new) = (dir.path().join("installed"), dir.path().join("new"));
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(
+            installed.join("theme.conf.user"),
+            "[General]\nbackground=mine.png\n",
+        )
+        .unwrap();
+        let secret = dir.path().join("secret");
+        std::fs::write(&secret, b"SECRET").unwrap();
+        std::fs::hard_link(&secret, installed.join("mine.png")).unwrap();
+        keep_sddm_settings(&new, &installed).unwrap();
+        assert!(new.join("mine.png").exists(), "a readable one is kept");
+        std::fs::remove_file(new.join("mine.png")).unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        keep_sddm_settings(&new, &installed).unwrap();
+        assert!(!new.join("mine.png").exists());
+        std::fs::remove_file(&secret).unwrap();
+        keep_sddm_settings(&new, &installed).unwrap();
+        assert!(
+            new.join("mine.png").exists(),
+            "a private one with one link is kept"
+        );
+    }
+
+    /// A store version that does not read back from the new folder's section
+    /// (one with a line break, a file it pushes over the metadata cap) is
+    /// refused while the installed theme is still in place; a plain one passes.
+    #[test]
+    fn a_version_that_does_not_read_back_is_refused_before_the_swap() {
+        let head = "[SddmGreeterTheme]\nName=T\n#";
+        let cap = usize::try_from(MAX_METADATA_BYTES).unwrap();
+        let full = format!("{head}{}\n", "x".repeat(cap - head.len() - 1));
+        for (body, version, refused) in [
+            ("[SddmGreeterTheme]\nName=T\n", "2.0", false),
+            ("[SddmGreeterTheme]\nName=T\n", "2.0\nName=Injected", true),
+            (full.as_str(), "2.0", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let installed = dir.path().join("installed");
+            write_sddm_desktop(&installed, "[SddmGreeterTheme]\nName=T\nVersion=0.1\n");
+            write_sddm_desktop(&dir.path().join("extract/T"), body);
+            let component = theme_component(&installed, "T", ComponentType::SddmTheme);
+            let resolved = resolve_direct_source(&dir.path().join("extract"), &component, version);
+            assert_eq!(
+                resolved.err().map(|refusal| refusal.message),
+                refused.then(|| "no valid SDDM Theme structure found in archive".to_string()),
+                "{version:?}"
+            );
+        }
+    }
+
+    /// A global `kpackagetool6` runs under umask 022 on both the direct route
+    /// and the sudo route, whatever the umask of the run or of sudo is, with
+    /// every argument crossed as its own positional parameter, and the shell
+    /// leaves no process behind: the child is the tool in its own process
+    /// group, and a timeout kills it through that group.
+    #[test]
+    fn a_global_kpackagetool_runs_under_umask_022_and_leaves_no_shell_behind() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::process::CommandExt as _;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = bin.join("kpackagetool6");
+        write_script(
+            &fake,
+            "#!/bin/sh\n\
+             if [ -n \"$PU_TEST_KPACKAGETOOL_SLEEP\" ]; then echo $$ > \"$PU_TEST_TOOL_PID\"; exec sleep 30; fi\n\
+             umask > \"$PU_TEST_TOOL_UMASK\"\n\
+             echo $$ > \"$PU_TEST_TOOL_PID\"\n\
+             awk '{print $5}' \"/proc/$$/stat\" > \"$PU_TEST_TOOL_PGID\"\n\
+             printf '%s\\n' \"$@\" > \"$PU_TEST_TOOL_ARGS\"\n\
+             mkdir -p \"$PU_TEST_TOOL_OUT/dir\"\n\
+             printf x > \"$PU_TEST_TOOL_OUT/src\"\n\
+             chmod 666 \"$PU_TEST_TOOL_OUT/src\"\n\
+             cp \"$PU_TEST_TOOL_OUT/src\" \"$PU_TEST_TOOL_OUT/file\"\n\
+             exit 7\n",
+        );
+        let fake_sudo = bin.join("sudo");
+        write_script(
+            &fake_sudo,
+            "#!/bin/sh\numask 077\nif [ \"$1\" = -n ]; then shift; fi\n\
+             printf '%s\\n' \"$*\" >> \"$PU_TEST_SUDO_LOG\"\nexec \"$@\"\n",
+        );
+        let path = OsString::from(format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        ));
+        let package = "dir with space;echo pwned";
+        let out = root.join("out");
+        let umask_file = root.join("umask");
+        let pid_file = root.join("pid");
+        let pgid_file = root.join("pgid");
+        let args_file = root.join("args");
+        let sudo_log = root.join("sudo.log");
+        let with_env = |cmd: &mut std::process::Command| {
+            cmd.env("PATH", &path)
+                .env("PU_TEST_TOOL_OUT", &out)
+                .env("PU_TEST_TOOL_UMASK", &umask_file)
+                .env("PU_TEST_TOOL_PID", &pid_file)
+                .env("PU_TEST_TOOL_PGID", &pgid_file)
+                .env("PU_TEST_TOOL_ARGS", &args_file)
+                .env("PU_TEST_SUDO_LOG", &sudo_log);
+        };
+        let mode = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        let expected_args: Vec<&str> = vec!["-t", "Plasma/Theme", "--global", "-u", package];
+
+        let direct = privilege::umask_022_command(
+            "kpackagetool6",
+            &[
+                OsStr::new("-t"),
+                OsStr::new("Plasma/Theme"),
+                OsStr::new("--global"),
+                OsStr::new("-u"),
+                OsStr::new(package),
+            ],
+            false,
+        );
+        let mut outer = std::process::Command::new("sh");
+        outer
+            .args(["-c", "umask 077; exec \"$@\"", "sh"])
+            .arg(direct.get_program())
+            .args(direct.get_args());
+        with_env(&mut outer);
+        let mut child = outer.process_group(0).spawn().unwrap();
+        let direct_pid = child.id().to_string();
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(7), "the direct tool's exit status");
+        assert_eq!(std::fs::read_to_string(&umask_file).unwrap().trim(), "0022");
+        assert_eq!(
+            std::fs::read_to_string(&pid_file).unwrap().trim(),
+            direct_pid,
+            "the shell stayed between the child and the tool"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&pgid_file).unwrap().trim(),
+            direct_pid
+        );
+        assert_eq!(
+            std::fs::read_to_string(&args_file)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            expected_args
+        );
+        assert_eq!(mode(&out.join("dir")), 0o755);
+        assert_eq!(mode(&out.join("file")), 0o644);
+
+        if !privilege::is_root() {
+            let (mut cmd, route) = kpackagetool_cmd("Plasma/Theme", true);
+            assert_eq!(route, Route::Elevated);
+            cmd.arg("-u").arg(package);
+            with_env(&mut cmd);
+            let mut child = cmd.process_group(0).spawn().unwrap();
+            let sudo_pid = child.id().to_string();
+            let status = child.wait().unwrap();
+            assert_eq!(status.code(), Some(7), "the elevated tool's exit status");
+            assert_eq!(std::fs::read_to_string(&umask_file).unwrap().trim(), "0022");
+            assert_eq!(
+                std::fs::read_to_string(&pid_file).unwrap().trim(),
+                sudo_pid,
+                "the elevated shell stayed between sudo and the tool"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&pgid_file).unwrap().trim(),
+                sudo_pid
+            );
+            assert_eq!(
+                std::fs::read_to_string(&args_file)
+                    .unwrap()
+                    .lines()
+                    .collect::<Vec<_>>(),
+                expected_args
+            );
+            assert_eq!(mode(&out.join("dir")), 0o755);
+            assert_eq!(mode(&out.join("file")), 0o644);
+            let log = std::fs::read_to_string(&sudo_log).unwrap();
+            assert!(
+                log.lines().any(|line| line.starts_with("sh -c umask 022;")
+                    && line.contains(" env LC_ALL=C LANGUAGE=C kpackagetool6 ")),
+                "the elevated call did not run the tool under umask 022: {log}"
+            );
+        }
+
+        // A timeout kills the exec'd tool through the child's process group
+        // on both routes, so the Route verdict reads it as gone.
+        let mut direct_timeout = privilege::umask_022_command(
+            "kpackagetool6",
+            &[
+                OsStr::new("-t"),
+                OsStr::new("Plasma/Theme"),
+                OsStr::new("--global"),
+            ],
+            false,
+        );
+        with_env(&mut direct_timeout);
+        direct_timeout.env("PU_TEST_KPACKAGETOOL_SLEEP", "1");
+        let failure = run_with_timeout(
+            &mut direct_timeout,
+            Route::Direct,
+            Duration::from_millis(100),
+            "kpackagetool6",
+        )
+        .unwrap_err();
+        assert_eq!(failure.message, "kpackagetool6 timed out after 0 s");
+        assert!(
+            !failure.process_may_still_run,
+            "a direct tool that exited on the group's SIGTERM was not read as gone"
+        );
+        assert!(
+            !process_running(recorded_pid(&pid_file)),
+            "the timed-out direct tool outlived the kill"
+        );
+        if !privilege::is_root() {
+            let (mut elevated_timeout, route) = kpackagetool_cmd("Plasma/Theme", true);
+            with_env(&mut elevated_timeout);
+            elevated_timeout.env("PU_TEST_KPACKAGETOOL_SLEEP", "1");
+            let failure = run_with_timeout(
+                &mut elevated_timeout,
+                route,
+                Duration::from_millis(100),
+                "kpackagetool6",
+            )
+            .unwrap_err();
+            assert_eq!(failure.message, "kpackagetool6 timed out after 0 s");
+            assert!(
+                !failure.process_may_still_run,
+                "an elevated tool that exited on the relayed SIGTERM was not read as gone"
+            );
+            assert!(
+                !process_running(recorded_pid(&pid_file)),
+                "the timed-out elevated tool outlived the kill"
+            );
+        }
     }
 }

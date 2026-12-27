@@ -232,10 +232,13 @@ pub(crate) fn update_component(
 
     let slot = install_slot.acquire();
     let prior = record::settle_prior(sites, component, &slot)?;
+    if let Unpacked::Direct(source) = &unpacked {
+        install::keep_login_settings(source, component)?;
+    }
     let backup_path = backup_component(component, backups, &slot)?;
     let record = record::Open::write(sites, component, backup_path.as_deref(), prior, &slot);
 
-    match execute_installation(&unpacked, component, &slot) {
+    match execute_installation(&unpacked, component, &update.latest_version, &slot) {
         Ok(()) => {
             // A rebuilt wallpaper keeps its `metadata.desktop` as it was, so
             // only its `metadata.json` takes the new version, and only when the
@@ -312,6 +315,19 @@ enum Unpacked {
     },
 }
 
+impl Unpacked {
+    /// The file or tree a `--system` install's permissions rule covers: the
+    /// download itself for a raw file or a rebuilt wallpaper, and the extract
+    /// directory for every shape built inside it.
+    fn permission_root<'a>(&'a self, extract_dir: &'a Path) -> &'a Path {
+        match self {
+            Self::RawFile(file) => file,
+            Self::RebuiltWallpaper { tree, .. } => tree,
+            Self::Direct(_) | Self::Package(_) | Self::Fallback { .. } => extract_dir,
+        }
+    }
+}
+
 /// Decides what the download installs, extracting and checking an archive and
 /// resolving what the component's type installs by, writing only
 /// `temp_path`. `served_name` is the file name the store served the download
@@ -323,16 +339,43 @@ enum Unpacked {
 /// the only thing its archive holds, is rebuilt here around that image (see
 /// [`install::rebuild_wallpaper_dir`]): the installed shape decides, so the
 /// update lands on the path the desktop config and the install record name.
-#[expect(
-    clippy::unnecessary_debug_formatting,
-    reason = "the download path is store-controlled: Display prints a newline in it raw"
-)]
+///
+/// A `--system` component's unpacked download gets the permissions every type
+/// installs with here, before the backup or any privileged step takes it.
 fn unpack_download(
     downloaded_path: &Path,
     served_name: Result<&str, &str>,
     component: &InstalledComponent,
     new_version: &str,
     temp_path: &Path,
+) -> Result<Unpacked, ComponentFailure> {
+    let extract_dir = temp_path.join(format!("extract-{}", component.directory_name));
+    let unpacked = unpack_download_content(
+        downloaded_path,
+        served_name,
+        component,
+        new_version,
+        temp_path,
+        &extract_dir,
+    )?;
+    if component.is_system {
+        install::normalize_unpacked_permissions(unpacked.permission_root(&extract_dir))?;
+    }
+    Ok(unpacked)
+}
+
+/// [`unpack_download`]'s extraction and resolution, writing only `temp_path`.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the download path is store-controlled: Display prints a newline in it raw"
+)]
+fn unpack_download_content(
+    downloaded_path: &Path,
+    served_name: Result<&str, &str>,
+    component: &InstalledComponent,
+    new_version: &str,
+    temp_path: &Path,
+    extract_dir: &Path,
 ) -> Result<Unpacked, ComponentFailure> {
     let is_single_file_type = matches!(
         component.component_type,
@@ -353,12 +396,11 @@ fn unpack_download(
             "the store served an empty file",
         ));
     }
-    let extract_dir = temp_path.join(format!("extract-{}", component.directory_name));
     if extract_dir.exists() {
-        fs::remove_dir_all(&extract_dir)
-            .map_err(|e| ComponentFailure::io(FailureKind::Extract, &extract_dir, e))?;
+        fs::remove_dir_all(extract_dir)
+            .map_err(|e| ComponentFailure::io(FailureKind::Extract, extract_dir, e))?;
     }
-    let extracted = download::extract_archive(downloaded_path, &extract_dir);
+    let extracted = download::extract_archive(downloaded_path, extract_dir);
     // A single-file component's download is the component file itself only
     // when `bsdtar` refused it as no archive it can read (libarchive bid no
     // format on it, or the listing's last line names the mtree reader with no
@@ -388,18 +430,23 @@ fn unpack_download(
         log::debug!(target: "cleanup", "failed to remove {downloaded_path:?}: {e}");
     }
     extracted?;
+    // The steps below write into the tree, which an archive of read-only
+    // entries would refuse; what they add gets its permissions at the end.
+    if component.is_system {
+        install::normalize_unpacked_permissions(extract_dir)?;
+    }
 
     // The package must be a regular package of the component the store entry
     // claims before any install step touches the installed tree: kpackagetool6
     // follows every symlink in the package and blocks on a FIFO, and a copy
     // would read whatever a link points at. The package root's own metadata is
     // named first, so its refusal names the file rather than the link in it.
-    install::verify_extracted_package(&extract_dir)?;
-    install::verify_package_tree(&extract_dir, component.component_type)?;
+    install::verify_extracted_package(extract_dir)?;
+    install::verify_package_tree(extract_dir, component.component_type)?;
     // A loose image carries no plugin id to compare; the rebuilt directory
     // keeps the installed metadata, and with it the installed id.
     if install::is_directory_wallpaper(component)
-        && let Some(image) = install::loose_wallpaper_image(&extract_dir)
+        && let Some(image) = install::loose_wallpaper_image(extract_dir)
         && let Some(image_name) = image.file_name()
     {
         return rebuilt_wallpaper(
@@ -409,28 +456,29 @@ fn unpack_download(
             temp_path,
         );
     }
-    install::verify_package_plugin_id(&extract_dir, component)?;
+    install::verify_package_plugin_id(extract_dir, component)?;
     match component.component_type.kpackage_type() {
         None => Ok(Unpacked::Direct(install::resolve_direct_source(
-            &extract_dir,
+            extract_dir,
             component,
+            new_version,
         )?)),
         Some(_) if component.component_type.has_direct_fallback() => {
             // `kpackagetool6` may write the component before the direct
             // fallback runs, so a package route that refuses on its own does
             // not fail the update. When no route can install, the pair
             // refuses here, before a backup exists.
-            let package = install::prepare_package(&extract_dir, component, new_version);
+            let package = install::prepare_package(extract_dir, component, new_version);
             if package.is_err() {
-                install::resolve_direct_source(&extract_dir, component)?;
+                install::resolve_direct_source(extract_dir, component, new_version)?;
             }
             Ok(Unpacked::Fallback {
-                tree: extract_dir,
+                tree: extract_dir.to_path_buf(),
                 package,
             })
         }
         Some(_) => Ok(Unpacked::Package(install::prepare_package(
-            &extract_dir,
+            extract_dir,
             component,
             new_version,
         )?)),
@@ -455,6 +503,7 @@ fn rebuilt_wallpaper(
 fn execute_installation(
     unpacked: &Unpacked,
     component: &InstalledComponent,
+    new_version: &str,
     _slot: &InstallSlotGuard<'_>,
 ) -> Result<(), ComponentFailure> {
     match unpacked {
@@ -475,7 +524,7 @@ fn execute_installation(
                         refused.message_line(),
                     );
                     return install::install_direct(
-                        &install::resolve_direct_source(tree, component)?,
+                        &install::resolve_direct_source(tree, component, new_version)?,
                         component,
                     );
                 }
@@ -493,7 +542,7 @@ fn execute_installation(
                         e.message_line(),
                     );
                     install::install_direct(
-                        &install::resolve_direct_source(tree, component)?,
+                        &install::resolve_direct_source(tree, component, new_version)?,
                         component,
                     )
                 }
@@ -533,6 +582,13 @@ fn patch_installed_metadata(update: &AvailableUpdate, _slot: &InstallSlotGuard<'
 
     let installed_json = component.path.join("metadata.json");
     let installed_desktop = component.path.join("metadata.desktop");
+
+    if component.component_type == ComponentType::SddmTheme {
+        // An SDDM theme's `Version` was written into its section before the
+        // swap (`resolve_direct_source`), so nothing is written into the
+        // installed folder after it.
+        return;
+    }
 
     if install::is_regular_file(&installed_json) {
         patch_json_metadata(
@@ -662,6 +718,11 @@ fn read_installed_version_trusting(
             user_knewstuff,
             trusted,
         );
+    }
+
+    // An SDDM theme's version lives in its `metadata.desktop` section alone.
+    if component.component_type == ComponentType::SddmTheme {
+        return install::sddm_metadata_value(&component.path, "Version");
     }
 
     // Try metadata.json first
@@ -816,7 +877,7 @@ mod tests {
             "the download was not taken as the component file itself"
         );
         let slot = InstallSlot::new();
-        execute_installation(&unpacked, component, &slot.acquire()).unwrap();
+        execute_installation(&unpacked, component, "2.0", &slot.acquire()).unwrap();
     }
 
     #[test]
@@ -837,7 +898,7 @@ mod tests {
         let component = color_scheme(&dest);
         let unpacked = unpack_download(&archive, Ok("download"), &component, "2.0", &temp).unwrap();
         let slot = InstallSlot::new();
-        execute_installation(&unpacked, &component, &slot.acquire()).unwrap();
+        execute_installation(&unpacked, &component, "2.0", &slot.acquire()).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(&dest).unwrap(),
@@ -1272,5 +1333,224 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
+    }
+
+    /// A `--system` unpacked download gets the permissions every component
+    /// type installs with: directories and executable files 0755, other
+    /// regular files 0644, links untouched, no setuid, setgid or sticky bit; a
+    /// user download keeps the modes extraction gave it.
+    #[test]
+    fn a_system_unpacked_download_gets_install_permissions_and_a_user_one_keeps_its_own() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fn mode(path: &Path) -> u32 {
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        }
+        fn set_mode(path: &Path, bits: u32) {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+        }
+        fn theme_component(path: &Path, is_system: bool) -> InstalledComponent {
+            InstalledComponent {
+                name: "IconTheme".to_string(),
+                directory_name: "IconTheme".to_string(),
+                version: "1.0".to_string(),
+                component_type: ComponentType::IconTheme,
+                path: path.to_path_buf(),
+                is_system,
+                release_date: String::new(),
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let theme = src.join("IconTheme");
+        std::fs::create_dir_all(theme.join("sub")).unwrap();
+        std::fs::write(theme.join("index.theme"), "[Icon Theme]\n").unwrap();
+        std::fs::write(theme.join("sub/plain"), b"x").unwrap();
+        std::fs::write(theme.join("sub/script.sh"), b"#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink("sub/plain", theme.join("link")).unwrap();
+        set_mode(&theme, 0o0700);
+        set_mode(&theme.join("sub"), 0o2777);
+        set_mode(&theme.join("sub/plain"), 0o0600);
+        set_mode(&theme.join("sub/script.sh"), 0o0700);
+        let archive = dir.path().join("package");
+        let status = std::process::Command::new("tar")
+            .args(["--create", "--format", "ustar", "--file"])
+            .arg(&archive)
+            .arg("--directory")
+            .arg(&src)
+            .arg("IconTheme")
+            .status()
+            .unwrap();
+        assert!(status.success(), "tar failed building the fixture");
+        let system_archive = dir.path().join("package-system");
+        std::fs::copy(&archive, &system_archive).unwrap();
+
+        let user_dir = dir.path().join("user");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        let user = theme_component(&dir.path().join("installed/IconTheme"), false);
+        let unpacked = unpack_download(&archive, Ok("download"), &user, "2.0", &user_dir).unwrap();
+        let Unpacked::Direct(super::install::DirectSource::Dir(user_source)) = unpacked else {
+            panic!("an icon theme did not resolve to a directory");
+        };
+        assert_eq!(mode(&user_source), 0o700);
+        assert_eq!(mode(&user_source.join("sub/plain")), 0o600);
+
+        let system_dir = dir.path().join("system");
+        std::fs::create_dir_all(&system_dir).unwrap();
+        let system = theme_component(&dir.path().join("installed/IconTheme"), true);
+        let unpacked =
+            unpack_download(&system_archive, Ok("download"), &system, "2.0", &system_dir).unwrap();
+        let Unpacked::Direct(super::install::DirectSource::Dir(source)) = unpacked else {
+            panic!("an icon theme did not resolve to a directory");
+        };
+        for (path, bits) in [
+            (source.clone(), 0o755),
+            (source.join("sub"), 0o755),
+            (source.join("sub/plain"), 0o644),
+            (source.join("sub/script.sh"), 0o755),
+        ] {
+            assert_eq!(mode(&path), bits, "{path:?}");
+        }
+        assert!(
+            std::fs::symlink_metadata(source.join("link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let download = dir.path().join("download");
+        std::fs::write(&download, "[Colors:View]\n").unwrap();
+        set_mode(&download, 0o0600);
+        let color = InstalledComponent {
+            name: "Scheme".to_string(),
+            directory_name: "Scheme.colors".to_string(),
+            version: "1.0".to_string(),
+            component_type: ComponentType::ColorScheme,
+            path: dir.path().join("installed/Scheme.colors"),
+            is_system: true,
+            release_date: String::new(),
+        };
+        let unpacked =
+            unpack_download(&download, Ok("download"), &color, "2.0", &system_dir).unwrap();
+        let Unpacked::RawFile(file) = unpacked else {
+            panic!("a raw color scheme was not a raw file");
+        };
+        assert_eq!(mode(&file), 0o644);
+
+        let tree = dir.path().join("modes");
+        std::fs::create_dir_all(tree.join("sticky")).unwrap();
+        std::fs::write(tree.join("setuid"), b"x").unwrap();
+        set_mode(&tree.join("sticky"), 0o1777);
+        set_mode(&tree.join("setuid"), 0o6755);
+        super::install::normalize_unpacked_permissions(&tree).unwrap();
+        assert_eq!(mode(&tree.join("sticky")), 0o755);
+        assert_eq!(mode(&tree.join("setuid")), 0o755);
+    }
+
+    const LATE_SETTINGS_CHILD: &str =
+        "installer::tests::login_settings_changed_while_a_theme_waits_for_its_turn_are_kept";
+
+    /// The settings a user picks while the theme waits for another component's
+    /// install are in the updated folder.
+    #[test]
+    fn login_settings_changed_while_a_theme_waits_for_its_turn_are_kept() {
+        let Some(root) = std::env::var_os("PU_TEST_ROOT").map(PathBuf::from) else {
+            let dir = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            let done = root.join("done");
+            let at = |name: &str| root.join(name).to_str().unwrap().to_string();
+            std::fs::create_dir_all(root.join("tmp")).unwrap();
+            let output = run_child(
+                LATE_SETTINGS_CHILD,
+                &root,
+                &[
+                    ("PU_TEST_ROOT", root.to_str().unwrap()),
+                    ("HOME", &at("home")),
+                    ("XDG_DATA_HOME", &at("data")),
+                    ("XDG_CACHE_HOME", &at("cache")),
+                    ("XDG_CONFIG_HOME", &at("config")),
+                    ("TMPDIR", &at("tmp")),
+                ],
+            );
+            assert!(
+                output.status.success() && done.exists(),
+                "child run failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+
+        let theme = root.join("themes/t");
+        std::fs::create_dir_all(&theme).unwrap();
+        std::fs::write(
+            theme.join("metadata.desktop"),
+            "[SddmGreeterTheme]\nName=T\nVersion=0.1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            theme.join("theme.conf.user"),
+            "[General]\nbackground=a.png\n",
+        )
+        .unwrap();
+        std::fs::write(theme.join("a.png"), b"FIRST").unwrap();
+        let archive = tar_holding(
+            &root,
+            "ustar",
+            "t/metadata.desktop",
+            "[SddmGreeterTheme]\nName=T\nVersion=1\n",
+        );
+        let url = super::download::tests::serve_once(std::fs::read(archive).unwrap());
+        let component = InstalledComponent::new("T", "t", ComponentType::SddmTheme, &theme);
+        let update = AvailableUpdate::builder(component, 1, "2.0")
+            .download_url(url)
+            .build();
+        let slot = InstallSlot::new();
+        let sites = RecordSites::scan(false);
+        let ledger = BackupLedger::default();
+        let client = reqwest::blocking::Client::new();
+
+        std::thread::scope(|scope| {
+            let turn = slot.acquire();
+            let updating = scope
+                .spawn(|| update_component(&update, &client, &(), &ledger, &slot, &sites).is_ok());
+            // The version is written into the unpacked theme as the last step
+            // before the wait, so once it is there the theme is waiting.
+            let unpacked = |entry: std::fs::DirEntry| {
+                std::fs::read_to_string(entry.path().join("extract-t/t/metadata.desktop"))
+                    .is_ok_and(|text| text.contains("Version=2.0"))
+            };
+            while !updating.is_finished()
+                && !std::fs::read_dir(root.join("tmp"))
+                    .unwrap()
+                    .flatten()
+                    .any(unpacked)
+            {
+                std::thread::yield_now();
+            }
+            std::fs::write(
+                theme.join("theme.conf.user"),
+                "[General]\nbackground=b.png\n",
+            )
+            .unwrap();
+            std::fs::write(theme.join("b.png"), b"SECOND").unwrap();
+            drop(turn);
+            assert!(updating.join().unwrap(), "the update failed");
+        });
+
+        assert_eq!(
+            std::fs::read_to_string(theme.join("metadata.desktop")).unwrap(),
+            "[SddmGreeterTheme]\nName=T\nVersion=2.0\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(theme.join("theme.conf.user")).unwrap(),
+            "[General]\nbackground=b.png\n"
+        );
+        assert_eq!(std::fs::read(theme.join("b.png")).unwrap(), b"SECOND");
+        std::fs::write(root.join("done"), b"ok").unwrap();
     }
 }

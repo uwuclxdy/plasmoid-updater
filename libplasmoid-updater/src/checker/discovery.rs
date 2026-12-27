@@ -184,13 +184,6 @@ fn scan_directory(
             continue;
         }
 
-        let Some(metadata) = read_metadata(&path) else {
-            continue;
-        };
-
-        let name = metadata.name().unwrap_or(&directory_name).to_string();
-        let version = metadata.version().unwrap_or("0.0.0").to_string();
-
         // Determine the correct component type by checking which registry
         // file contains this directory name. Fall back to the default type.
         let (component_type, release_date) = registry_maps
@@ -200,6 +193,13 @@ fn scan_directory(
                     .map(|e| (*ct, e.release_date.clone()))
             })
             .unwrap_or((default_type, String::new()));
+
+        let Some(metadata) = read_metadata(&path, component_type) else {
+            continue;
+        };
+
+        let name = metadata.name().unwrap_or(&directory_name).to_string();
+        let version = metadata.version().unwrap_or("0.0.0").to_string();
 
         components.push(InstalledComponent {
             name,
@@ -216,7 +216,9 @@ fn scan_directory(
 }
 
 /// Reads a component's metadata, preferring `metadata.json` over
-/// `metadata.desktop`. A file that exists but cannot be read or parsed is
+/// `metadata.desktop`. An SDDM theme has only `metadata.desktop`, whose
+/// `[SddmGreeterTheme]` section holds its values; a `metadata.json` beside it
+/// changes nothing. A file that exists but cannot be read or parsed is
 /// reported, so a present component is never dropped without a trace. Only a
 /// regular file is opened: a FIFO, socket or device named `metadata.json` would
 /// otherwise wait for a writer that never comes.
@@ -224,7 +226,13 @@ fn scan_directory(
     clippy::unnecessary_debug_formatting,
     reason = "the metadata path is store-controlled: Display prints a newline in it raw"
 )]
-pub(crate) fn read_metadata(package_dir: &Path) -> Option<PackageMetadata> {
+pub(crate) fn read_metadata(
+    package_dir: &Path,
+    component_type: ComponentType,
+) -> Option<PackageMetadata> {
+    if component_type == ComponentType::SddmTheme {
+        return read_metadata_desktop(package_dir, component_type);
+    }
     let json_path = package_dir.join("metadata.json");
     if !crate::installer::is_regular_file(&json_path) {
         match json_path.symlink_metadata() {
@@ -237,7 +245,7 @@ pub(crate) fn read_metadata(package_dir: &Path) -> Option<PackageMetadata> {
             }
             Err(_) => {}
         }
-        return read_metadata_desktop(package_dir);
+        return read_metadata_desktop(package_dir, component_type);
     }
     if !crate::installer::metadata_size_ok(&json_path) {
         log::warn!(
@@ -246,7 +254,7 @@ pub(crate) fn read_metadata(package_dir: &Path) -> Option<PackageMetadata> {
             json_path.as_os_str(),
             crate::installer::MAX_METADATA_BYTES
         );
-        return read_metadata_desktop(package_dir);
+        return read_metadata_desktop(package_dir, component_type);
     }
     match fs::read_to_string(&json_path) {
         Ok(content) => match serde_json::from_str(&content) {
@@ -256,14 +264,26 @@ pub(crate) fn read_metadata(package_dir: &Path) -> Option<PackageMetadata> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => log::warn!(target: "discovery", "cannot read {json_path:?}: {e}"),
     }
-    read_metadata_desktop(package_dir)
+    read_metadata_desktop(package_dir, component_type)
 }
+
+/// A value read from an SDDM theme's `[SddmGreeterTheme]` section, with the
+/// blanks, tabs and carriage returns around it removed, as KConfig reads it.
+pub(crate) fn trim_sddm_value(value: &str) -> &str {
+    value.trim_matches(|c| matches!(c, ' ' | '\t' | '\r'))
+}
+
+/// The section an SDDM theme's `metadata.desktop` holds its values in.
+pub(crate) const SDDM_SECTION: &str = "SddmGreeterTheme";
 
 #[expect(
     clippy::unnecessary_debug_formatting,
     reason = "the metadata path is store-controlled: Display prints a newline in it raw"
 )]
-fn read_metadata_desktop(package_dir: &Path) -> Option<PackageMetadata> {
+fn read_metadata_desktop(
+    package_dir: &Path,
+    component_type: ComponentType,
+) -> Option<PackageMetadata> {
     let path = package_dir.join("metadata.desktop");
     match path.try_exists() {
         Ok(false) => return None,
@@ -293,18 +313,40 @@ fn read_metadata_desktop(package_dir: &Path) -> Option<PackageMetadata> {
             return None;
         }
     };
-    let Some(section) = entry.section("Desktop Entry") else {
-        // An SDDM theme holds `[SddmGreeterTheme]` and no `[Desktop Entry]`,
-        // and stays unlisted without drawing this warning until SDDM themes
-        // have a feature of their own.
-        if entry.section("SddmGreeterTheme").is_none() {
-            log::warn!(
-                target: "discovery",
-                "ignoring {path:?}: it has no [Desktop Entry] section"
-            );
-        }
+    let section_name = if component_type == ComponentType::SddmTheme {
+        SDDM_SECTION
+    } else {
+        "Desktop Entry"
+    };
+    let Some(section) = entry.section(section_name) else {
+        log::warn!(
+            target: "discovery",
+            "ignoring {path:?}: it has no [{section_name}] section"
+        );
         return None;
     };
+
+    if component_type == ComponentType::SddmTheme {
+        let attr = |key: &str| {
+            section
+                .attr(key)
+                .first()
+                .map(|value| trim_sddm_value(value))
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        return Some(PackageMetadata {
+            kplugin: Some(crate::types::KPluginInfo {
+                name: attr("Name"),
+                version: attr("Version"),
+                icon: None,
+                description: None,
+                authors: attr("Author")
+                    .map(|name| vec![crate::types::KPluginAuthor { name: Some(name) }])
+                    .unwrap_or_default(),
+            }),
+        });
+    }
 
     let attr = |key: &str| section.attr(key).first().map(|s| s.to_string());
 
@@ -473,31 +515,27 @@ mod tests {
         assert_eq!(user.len(), 2, "a user scan read trust: {user:?}");
     }
 
-    /// A `metadata.desktop` without `[Desktop Entry]` warns and its component
-    /// is left out; an SDDM theme's `[SddmGreeterTheme]` alone warns nothing
-    /// and stays unlisted.
+    /// A widget folder's `metadata.desktop` without a `[Desktop Entry]`
+    /// section warns, `[SddmGreeterTheme]` alone included; the section counts
+    /// for SDDM themes alone.
     #[test]
-    fn a_metadata_desktop_without_desktop_entry_warns_and_an_sddm_theme_does_not() {
+    fn a_widgets_metadata_desktop_without_desktop_entry_section_warns() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("widgets");
-        let widget_dir = folder.join("NoEntry-warn-a");
-        std::fs::create_dir_all(&widget_dir).unwrap();
+        let other = folder.join("NoEntry-warn-a");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("metadata.desktop"), "[Other]\nName=No Entry\n").unwrap();
+        let widget_with_sddm = folder.join("Widget-sddm-a");
+        std::fs::create_dir_all(&widget_with_sddm).unwrap();
         std::fs::write(
-            widget_dir.join("metadata.desktop"),
-            "[Other]\nName=No Entry\n",
-        )
-        .unwrap();
-        let sddm_dir = folder.join("Sddm-warn-a");
-        std::fs::create_dir_all(&sddm_dir).unwrap();
-        std::fs::write(
-            sddm_dir.join("metadata.desktop"),
+            widget_with_sddm.join("metadata.desktop"),
             "[SddmGreeterTheme]\nName=Login\n",
         )
         .unwrap();
         let maps: Vec<(ComponentType, HashMap<String, registry::RegistryEntry>)> = Vec::new();
-        let mut components = Vec::new();
+        let mut widgets = Vec::new();
         let lines = crate::testutil::logs::captured_logs_while(|| {
-            components = scan_directory(
+            widgets = scan_directory(
                 fs::read_dir(&folder).unwrap(),
                 &folder,
                 ComponentType::PlasmaWidget,
@@ -507,15 +545,108 @@ mod tests {
             );
         });
 
-        assert!(components.is_empty(), "{components:?}");
+        assert!(widgets.is_empty(), "{widgets:?}");
         assert_eq!(
             crate::testutil::logs::naming(&lines, "NoEntry-warn-a").len(),
             1,
             "{lines:?}"
         );
-        assert!(
-            crate::testutil::logs::naming(&lines, "Sddm-warn-a").is_empty(),
+        assert_eq!(
+            crate::testutil::logs::naming(&lines, "Widget-sddm-a").len(),
+            1,
             "{lines:?}"
         );
+    }
+
+    /// An SDDM theme lists its trimmed section values, falls back to its folder
+    /// name and `0.0.0` when its section leaves them empty or missing, warns
+    /// once when its `metadata.desktop` lacks the section, and ignores a
+    /// `metadata.json` beside it.
+    #[test]
+    fn sddm_themes_list_trimmed_section_values_and_ignore_metadata_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("sddm");
+        let trimmed = folder.join("Trimmed-theme-a");
+        std::fs::create_dir_all(&trimmed).unwrap();
+        std::fs::write(
+            trimmed.join("metadata.desktop"),
+            "[SddmGreeterTheme]\r\nName=QTStep \t\r\nVersion = 0.1 \r\nAuthor= l4k1 \r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            trimmed.join("metadata.json"),
+            r#"{"KPlugin":{"Name":"Json Name","Version":"9.9","Id":"other"}}"#,
+        )
+        .unwrap();
+        let empty = folder.join("Empty-theme-a");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(
+            empty.join("metadata.desktop"),
+            "[SddmGreeterTheme]\nName=\nVersion= \t\nTheme-Id=Empty\n",
+        )
+        .unwrap();
+        let missing = folder.join("Missing-theme-a");
+        std::fs::create_dir_all(&missing).unwrap();
+        std::fs::write(
+            missing.join("metadata.desktop"),
+            "[SddmGreeterTheme]\nAuthor=Someone\n",
+        )
+        .unwrap();
+        let no_section = folder.join("NoSection-theme-a");
+        std::fs::create_dir_all(&no_section).unwrap();
+        std::fs::write(no_section.join("metadata.desktop"), "[Other]\nVersion=1\n").unwrap();
+        let json_only = folder.join("JsonOnly-theme-a");
+        std::fs::create_dir_all(&json_only).unwrap();
+        std::fs::write(
+            json_only.join("metadata.json"),
+            r#"{"KPlugin":{"Name":"Json Only","Version":"9"}}"#,
+        )
+        .unwrap();
+        let maps: Vec<(ComponentType, HashMap<String, registry::RegistryEntry>)> = Vec::new();
+        let mut themes = Vec::new();
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            themes = scan_directory(
+                fs::read_dir(&folder).unwrap(),
+                &folder,
+                ComponentType::SddmTheme,
+                false,
+                &maps,
+                never_trusted,
+            );
+        });
+
+        themes.sort_by(|a, b| a.directory_name.cmp(&b.directory_name));
+        let rows: Vec<(&str, &str, &str)> = themes
+            .iter()
+            .map(|c| {
+                (
+                    c.directory_name.as_str(),
+                    c.name.as_str(),
+                    c.version.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Empty-theme-a", "Empty-theme-a", "0.0.0"),
+                ("Missing-theme-a", "Missing-theme-a", "0.0.0"),
+                ("Trimmed-theme-a", "QTStep", "0.1"),
+            ]
+        );
+        let warnings = crate::testutil::logs::naming(&lines, "NoSection-theme-a");
+        assert_eq!(warnings.len(), 1, "{lines:?}");
+        assert!(
+            warnings[0].contains("it has no [SddmGreeterTheme] section"),
+            "{warnings:?}"
+        );
+        assert!(
+            crate::testutil::logs::naming(&lines, "JsonOnly-theme-a").is_empty(),
+            "{lines:?}"
+        );
+        let metadata = read_metadata(&trimmed, ComponentType::SddmTheme).unwrap();
+        assert_eq!(metadata.name(), Some("QTStep"));
+        assert_eq!(metadata.version(), Some("0.1"));
+        assert_eq!(metadata.author_names(), ["l4k1"]);
     }
 }

@@ -725,7 +725,7 @@ pub(crate) fn extract_archive(archive_path: &Path, dest: &Path) -> Result<(), Co
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::installer) mod tests {
 
     use super::*;
     use crate::types::{ComponentType, InstalledComponent};
@@ -771,7 +771,7 @@ mod tests {
     }
 
     /// Serves `body` once over HTTP on a loopback port and returns its URL.
-    fn serve_once(body: Vec<u8>) -> String {
+    pub(in crate::installer) fn serve_once(body: Vec<u8>) -> String {
         serve_with_length(body, true)
     }
 
