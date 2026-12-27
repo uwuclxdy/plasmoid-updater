@@ -11,7 +11,7 @@ pub(crate) use manager::{RegistryEntry, RegistryManager};
 pub(crate) use utils::{extract_date_from_iso, normalize_path};
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map},
     fmt, fs,
     io::Write as _,
     os::unix::fs::MetadataExt,
@@ -706,6 +706,13 @@ fn name_parse_error(error: Error, file: fmt::Arguments<'_>) -> Error {
 /// A `--system` run reads only the trusted system registries: the user's
 /// registry is writable by anything running as the user, so an entry in it must
 /// not decide the type or release date of a system component either.
+///
+/// Of the entries answering to one name, the first naming a component in the
+/// folder discovery scans for this type wins; any other, such as the old path
+/// of a moved data directory or a same-named component under another system
+/// root, answers only where none does. The updater records its update in the
+/// scanned component's own entry, so another entry's old date would otherwise
+/// offer the installed version again on every run.
 pub(crate) fn load_registry_map(
     component_type: ComponentType,
     system: bool,
@@ -750,7 +757,12 @@ fn load_registry_map_trusting(
         )
     };
 
-    let mut map = HashMap::new();
+    let scanned = utils::normalize_path(&if system {
+        component_type.system_path()
+    } else {
+        component_type.user_path()
+    });
+    let mut map: HashMap<String, (bool, RegistryEntry)> = HashMap::new();
     for path in registries {
         let exists = path.try_exists().map_err(|e| Error::Io {
             path: path.clone(),
@@ -760,12 +772,30 @@ fn load_registry_map_trusting(
             continue;
         }
         for entry in read_registry_file(&path)? {
-            if let Some(directory_name) = utils::lookup_name(&entry.installed_path, &install_dirs) {
-                map.entry(directory_name).or_insert(entry);
+            let Some(directory_name) = utils::lookup_name(&entry.installed_path, &install_dirs)
+            else {
+                continue;
+            };
+            let own = !climbs(&entry.installed_path)
+                && install_key(component_type, &entry.installed_path, &install_dirs)
+                    .path
+                    .parent()
+                    == Some(scanned.as_path());
+            match map.entry(directory_name) {
+                hash_map::Entry::Vacant(slot) => {
+                    slot.insert((own, entry));
+                }
+                hash_map::Entry::Occupied(mut slot) if own && !slot.get().0 => {
+                    slot.insert((own, entry));
+                }
+                hash_map::Entry::Occupied(_) => {}
             }
         }
     }
-    Ok(map)
+    Ok(map
+        .into_iter()
+        .map(|(name, (_, entry))| (name, entry))
+        .collect())
 }
 
 /// Where `component_type`'s components sit for a run of this mode: under the
@@ -1029,11 +1059,12 @@ pub(crate) fn read_component_version_trusting(
     entries
         .iter()
         .find(|entry| {
-            install_key(
-                component.component_type,
-                &entry.installed_path,
-                &install_dirs,
-            ) == wanted
+            !climbs(&entry.installed_path)
+                && install_key(
+                    component.component_type,
+                    &entry.installed_path,
+                    &install_dirs,
+                ) == wanted
         })
         .map(|entry| entry.version.clone())
 }
@@ -1110,14 +1141,12 @@ fn update_registry_file(
     };
 
     let fields = xml::UpdateFields {
-        directory_name: &component.directory_name,
         component_type: component.component_type,
         content_id: update.content_id,
         new_version: &update.latest_version,
         download_url: &update.download_url,
         installed_path: &component.path,
         release_date: &release_date,
-        name_fallback: !system,
         install_dirs,
     };
 
@@ -1157,23 +1186,74 @@ fn update_registry_file(
 }
 
 /// Replaces `registry`'s content atomically, through sudo when it is a system
-/// registry.
+/// registry and the run is not root itself.
 fn write_registry(
     registry: &Path,
     content: &str,
     expected: Option<&str>,
     system: bool,
 ) -> Result<()> {
-    if system && !privilege::is_root() {
-        write_registry_elevated(registry, content, expected)
+    if system {
+        write_system_registry(registry, content, expected)
     } else {
         write_registry_atomically(registry, content, expected)
     }
 }
 
+/// Replaces a system registry, which is a regular file: the trust check
+/// refused a link, and one appearing since is left alone with the error a
+/// registry another program changed draws. Only a link made between the last
+/// re-read and the rename is replaced, the file it leads to untouched. A
+/// device, a directory, a FIFO or a socket is no registry a write replaces
+/// either, and neither is a registry whose directory is reached through a
+/// link: the trust check judged the directory's own path, and a write there
+/// would rename into the directory the link leads to, over the registry file
+/// it holds.
+fn write_system_registry(registry: &Path, content: &str, expected: Option<&str>) -> Result<()> {
+    let keep_mode = match fs::symlink_metadata(registry) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(changed_during_the_update(registry));
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(Error::Io {
+                path: registry.to_path_buf(),
+                source: std::io::Error::from(std::io::ErrorKind::InvalidInput),
+            });
+        }
+        Ok(metadata) => Some(metadata.mode() & 0o7777),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(Error::Io {
+                path: registry.to_path_buf(),
+                source: e,
+            });
+        }
+    };
+    let linked_dir = registry.parent().is_some_and(|dir| {
+        fs::canonicalize(dir).is_ok_and(|real| real != utils::normalize_path(dir))
+    });
+    if linked_dir {
+        return Err(changed_during_the_update(registry));
+    }
+    if privilege::is_root() {
+        replace_registry(registry, registry, content, expected)
+    } else {
+        write_registry_elevated(registry, content, expected, keep_mode)
+    }
+}
+
 /// Replaces a root-owned registry through a temp file in its own directory, an
-/// fsync, a permission copy and a rename, every step through sudo.
-fn write_registry_elevated(registry: &Path, content: &str, expected: Option<&str>) -> Result<()> {
+/// owner, group and permission copy, an fsync and a rename.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the temp path is quoted as data: Display prints a newline in it raw"
+)]
+fn write_registry_elevated(
+    registry: &Path,
+    content: &str,
+    expected: Option<&str>,
+    keep_mode: Option<u32>,
+) -> Result<()> {
     let invalid_input = || Error::Io {
         path: registry.to_path_buf(),
         source: std::io::Error::from(std::io::ErrorKind::InvalidInput),
@@ -1186,42 +1266,56 @@ fn write_registry_elevated(registry: &Path, content: &str, expected: Option<&str
         .file_name()
         .ok_or_else(invalid_input)?
         .to_string_lossy();
-    let mode = match fs::metadata(registry) {
-        Ok(metadata) => Some(metadata.mode() & 0o7777),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            return Err(Error::Io {
-                path: registry.to_path_buf(),
-                source: e,
-            });
-        }
-    };
     let temp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    if fs::symlink_metadata(&temp).is_ok() {
+        // `tee` would write through a link of that name.
+        return Err(Error::Io {
+            path: temp,
+            source: std::io::Error::from(std::io::ErrorKind::AlreadyExists),
+        });
+    }
 
-    let written = write_elevated_temp(registry, dir, &temp, content, mode, expected);
+    let written = write_elevated_temp(registry, dir, &temp, content, keep_mode, expected);
 
-    if written.is_err() {
-        let _ = privilege::remove_file(&temp);
+    if written.is_err()
+        && let Err(e) = privilege::remove_file_as_root(&temp)
+    {
+        log::warn!(target: "registry", "failed to remove {temp:?}: {}", e.message);
     }
     written
 }
 
-/// Fills `temp` with `content` through sudo, keeps `mode`, and renames it over
-/// `registry` once the registry is still what the caller read.
+/// Fills `temp` with `content` through sudo, gives it the registry's owner,
+/// group and mode (the shared 0644 when `keep_mode` is `None`), and renames it
+/// over `registry` once the registry is still what the caller read.
+///
+/// The owner, group and mode are set before the fsync: sudo's `tee` makes the
+/// temp root's, and under a umask of 027 or 077 it is unreadable by the
+/// invoking user, who runs the fsync. That user read the registry through the
+/// same owner, group and mode.
 fn write_elevated_temp(
     registry: &Path,
     dir: &Path,
     temp: &Path,
     content: &str,
-    mode: Option<u32>,
+    keep_mode: Option<u32>,
     expected: Option<&str>,
 ) -> Result<()> {
     privilege::write_file_as_root(temp, content.as_bytes()).map_err(|e| elevated_error(temp, e))?;
-    sync_file(temp)?;
-    if let Some(mode) = mode {
-        privilege::set_mode_as_root(temp, mode).map_err(|e| elevated_error(temp, e))?;
+    match keep_mode {
+        Some(mode) => {
+            privilege::copy_owner_as_root(registry, temp).map_err(|e| elevated_error(temp, e))?;
+            privilege::set_mode_as_root(temp, mode).map_err(|e| elevated_error(temp, e))?;
+        }
+        None => {
+            // A registry already gone when the caller read it is created
+            // readable by the user whose next run reads it, as a shared system
+            // file is; one that vanished since is refused before the rename.
+            privilege::set_mode_as_root(temp, 0o644).map_err(|e| elevated_error(temp, e))?;
+        }
     }
-    ensure_unchanged(registry, expected)?;
+    sync_file(temp)?;
+    ensure_unchanged(registry, registry, expected)?;
     privilege::replace_file_as_root(temp, registry).map_err(|e| elevated_error(registry, e))?;
     sync_file(dir)
 }
@@ -1245,11 +1339,71 @@ fn sync_file(path: &Path) -> Result<()> {
         })
 }
 
-/// Errors unless `path` still holds `expected` (`None`: does not exist).
+/// How many links a write follows before it gives up, the kernel's own bound.
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// The file a write to `path` reaches: the link chain on `path`'s final
+/// component is resolved, as the kernel resolves it for the operations a write
+/// makes, so a registry that is a symlink keeps its link and its target
+/// receives the entry.
+///
+/// A path that is no link is returned as it is, and so is an absent one; a
+/// final link whose target is missing resolves to where the create lands. A
+/// path that is no regular file (a device, a directory, a FIFO, a socket) is
+/// refused, and so is any other lookup failure (a permission error, a loop):
+/// the write must not silently land somewhere the caller did not name.
+fn write_target(path: &Path) -> Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..=MAX_SYMLINK_HOPS {
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let target = fs::read_link(&current).map_err(|e| Error::Io {
+                    path: current.clone(),
+                    source: e,
+                })?;
+                current = match (target.is_absolute(), current.parent()) {
+                    (true, _) | (false, None) => target,
+                    (false, Some(parent)) => parent.join(target),
+                };
+            }
+            Ok(metadata) if metadata.is_file() => return Ok(current),
+            Ok(_) => {
+                return Err(Error::Io {
+                    path: current,
+                    source: std::io::Error::from(std::io::ErrorKind::InvalidInput),
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(current),
+            Err(e) => {
+                return Err(Error::Io {
+                    path: current,
+                    source: e,
+                });
+            }
+        }
+    }
+    Err(Error::Io {
+        path: path.to_path_buf(),
+        source: std::io::Error::from_raw_os_error(nix::libc::ELOOP),
+    })
+}
+
+/// The error a write leaves when the registry is no longer what the caller
+/// read: another program rewrote it, or it now leads somewhere else.
+fn changed_during_the_update(path: &Path) -> Error {
+    Error::Io {
+        path: path.to_path_buf(),
+        source: std::io::Error::other("changed by another program during the update"),
+    }
+}
+
+/// Errors unless `path` still holds `expected` (`None`: does not exist) and
+/// still leads to `target`, the file the write replaces.
 ///
 /// Discover shares no lock with this library, so a registry rewritten since the
-/// caller read it is left alone instead of overwritten.
-fn ensure_unchanged(path: &Path, expected: Option<&str>) -> Result<()> {
+/// caller read it, or a link retargeted since the write resolved it, is left
+/// alone instead of overwritten.
+fn ensure_unchanged(path: &Path, target: &Path, expected: Option<&str>) -> Result<()> {
     let current = match fs::read_to_string(path) {
         Ok(current) => Some(current),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1260,42 +1414,54 @@ fn ensure_unchanged(path: &Path, expected: Option<&str>) -> Result<()> {
             });
         }
     };
-    if current.as_deref() != expected {
-        return Err(Error::Io {
-            path: path.to_path_buf(),
-            source: std::io::Error::other("changed by another program during the update"),
-        });
+    if current.as_deref() != expected || write_target(path)? != target {
+        return Err(changed_during_the_update(path));
     }
     Ok(())
 }
 
-/// Replaces `path`'s content through a temp file in its own directory, an
-/// fsync and a rename.
-///
-/// A failed or interrupted write therefore leaves the previous registry
-/// intact, and a rename cannot land across filesystems. The original file's
-/// permissions are preserved.
+/// Replaces the file `path` leads to through a temp file beside it, an fsync
+/// and a rename, so a registry that is a symlink keeps its link and its target
+/// receives the entry.
 ///
 /// `expected` is what the caller read before building `content`; a registry
-/// that no longer holds it was rewritten by another program (Discover shares no
-/// lock with this library) and is left alone. Only the window between this
-/// re-read and the rename stays open.
+/// that no longer holds it, or a link that no longer leads to the file the
+/// write resolved, was changed by another program (Discover shares no lock with
+/// this library) and is left alone. Only the window between this re-read and
+/// the rename stays open.
 fn write_registry_atomically(path: &Path, content: &str, expected: Option<&str>) -> Result<()> {
+    replace_registry(path, &write_target(path)?, content, expected)
+}
+
+/// [`write_registry_atomically`] onto `target`: a temp file beside it, an
+/// fsync and a rename, refused when `path` leads anywhere else by then.
+///
+/// A failed or interrupted write therefore leaves the previous registry
+/// intact, and a rename cannot land across filesystems. The target file's
+/// permissions are preserved, and by a root run its owner and group too. A
+/// system registry is its own target, so one that became a link is left alone
+/// instead of followed.
+fn replace_registry(
+    path: &Path,
+    target: &Path,
+    content: &str,
+    expected: Option<&str>,
+) -> Result<()> {
     let invalid_input = || Error::Io {
         path: path.to_path_buf(),
         source: std::io::Error::from(std::io::ErrorKind::InvalidInput),
     };
-    let dir = path
+    let dir = target
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .ok_or_else(invalid_input)?;
 
-    let permissions = match fs::metadata(path) {
-        Ok(metadata) => Some(metadata.permissions()),
+    let kept = match fs::metadata(target) {
+        Ok(metadata) => Some(metadata),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
             return Err(Error::Io {
-                path: path.to_path_buf(),
+                path: target.to_path_buf(),
                 source: e,
             });
         }
@@ -1313,19 +1479,27 @@ fn write_registry_atomically(path: &Path, content: &str, expected: Option<&str>)
         path: tmp.path().to_path_buf(),
         source: e,
     })?;
-    if let Some(permissions) = permissions {
-        tmp.as_file()
-            .set_permissions(permissions)
+    if let Some(kept) = kept {
+        // The temp is this process's own file; a root run replaces one whose
+        // owner and group may be another's, and only root may give a file
+        // away, so it must copy them before the rename.
+        let owned = if privilege::is_root() {
+            std::os::unix::fs::fchown(tmp.as_file(), Some(kept.uid()), Some(kept.gid()))
+        } else {
+            Ok(())
+        };
+        owned
+            .and_then(|()| tmp.as_file().set_permissions(kept.permissions()))
             .map_err(|e| Error::Io {
                 path: tmp.path().to_path_buf(),
                 source: e,
             })?;
     }
 
-    ensure_unchanged(path, expected)?;
+    ensure_unchanged(path, target, expected)?;
 
-    tmp.persist(path).map_err(|e| Error::Io {
-        path: path.to_path_buf(),
+    tmp.persist(target).map_err(|e| Error::Io {
+        path: target.to_path_buf(),
         source: e.error,
     })?;
 
@@ -1334,7 +1508,7 @@ fn write_registry_atomically(path: &Path, content: &str, expected: Option<&str>)
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
     use super::*;
     use crate::testutil::logs::naming;
@@ -1388,6 +1562,361 @@ mod tests {
         assert_eq!(entries.len(), 1, "leftover temp file: {entries:?}");
     }
 
+    /// An update for a color scheme at `path`, as a user write records it.
+    fn scheme_update(path: &Path) -> AvailableUpdate {
+        AvailableUpdate::builder(
+            InstalledComponent::new("Fake", "Fake.colors", ComponentType::ColorScheme, path),
+            42,
+            "2.0",
+        )
+        .download_url("https://example.test/dl")
+        .build()
+    }
+
+    /// `dir`'s entry names, sorted.
+    fn entry_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_registry_write_follows_a_link_chain_to_the_file_it_leads_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry_dir = dir.path().join("knewstuff3");
+        let target_dir = dir.path().join("registries");
+        fs::create_dir_all(&registry_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        let target = target_dir.join("colorschemes.knsregistry");
+        fs::write(&target, "").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        // A relative link to an absolute link to the file the run read.
+        let second = registry_dir.join("window-decorations.knsregistry");
+        std::os::unix::fs::symlink(&target, &second).unwrap();
+        let first = registry_dir.join("aurorae.knsregistry");
+        std::os::unix::fs::symlink("window-decorations.knsregistry", &first).unwrap();
+
+        update_registry_file(
+            &first,
+            &scheme_update(&dir.path().join("color-schemes/Fake.colors")),
+            false,
+            &utils::InstallDirs::default(),
+        )
+        .unwrap();
+
+        assert!(
+            fs::symlink_metadata(&first)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the first link was replaced by a regular file"
+        );
+        assert_eq!(
+            fs::read_link(&first).unwrap(),
+            Path::new("window-decorations.knsregistry"),
+            "the first link's own target changed"
+        );
+        assert!(
+            fs::symlink_metadata(&second)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the second link was replaced by a regular file"
+        );
+        assert_eq!(fs::read_link(&second).unwrap(), target);
+        let written = fs::read_to_string(&target).unwrap();
+        assert!(written.contains("<version>2.0</version>"), "{written}");
+        assert_eq!(
+            fs::metadata(&target).unwrap().mode() & 0o777,
+            0o640,
+            "the target's mode changed"
+        );
+        assert_eq!(
+            entry_names(&registry_dir),
+            ["aurorae.knsregistry", "window-decorations.knsregistry"],
+            "a temp file stayed beside the links"
+        );
+        assert_eq!(
+            entry_names(&target_dir),
+            ["colorschemes.knsregistry"],
+            "a temp file stayed beside the target"
+        );
+    }
+
+    #[test]
+    fn a_registry_write_makes_its_temp_file_beside_the_file_the_link_leads_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let link_dir = dir.path().join("linked");
+        let target_dir = dir.path().join("targets");
+        fs::create_dir_all(&link_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        let target = target_dir.join("colorschemes.knsregistry");
+        fs::write(&target, "old").unwrap();
+        let link = link_dir.join("colorschemes.knsregistry");
+        std::os::unix::fs::symlink("../targets/colorschemes.knsregistry", &link).unwrap();
+        // The link's own directory refuses the write; only a temp beside the
+        // target lets it land.
+        fs::set_permissions(&link_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = write_registry_atomically(&link, "new", Some("old"));
+
+        fs::set_permissions(&link_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        result.unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link was replaced by a regular file"
+        );
+        assert_eq!(entry_names(&link_dir), ["colorschemes.knsregistry"]);
+        assert_eq!(entry_names(&target_dir), ["colorschemes.knsregistry"]);
+    }
+
+    #[test]
+    fn a_registry_link_whose_target_is_missing_keeps_the_link_and_creates_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry_dir = dir.path().join("knewstuff3");
+        fs::create_dir_all(&registry_dir).unwrap();
+        let target = registry_dir.join("window-decorations.knsregistry");
+        let link = registry_dir.join("aurorae.knsregistry");
+        std::os::unix::fs::symlink("window-decorations.knsregistry", &link).unwrap();
+
+        update_registry_file(
+            &link,
+            &scheme_update(&dir.path().join("color-schemes/Fake.colors")),
+            false,
+            &utils::InstallDirs::default(),
+        )
+        .unwrap();
+
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link was replaced by a regular file"
+        );
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            Path::new("window-decorations.knsregistry")
+        );
+        let written = fs::read_to_string(&target).unwrap();
+        assert!(written.contains("<version>2.0</version>"), "{written}");
+        assert_eq!(
+            entry_names(&registry_dir),
+            ["aurorae.knsregistry", "window-decorations.knsregistry"]
+        );
+    }
+
+    #[test]
+    fn a_registry_link_whose_target_directory_is_missing_fails_and_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("colorschemes.knsregistry");
+        std::os::unix::fs::symlink("missing/colorschemes.knsregistry", &link).unwrap();
+
+        let result = write_registry_atomically(&link, "new", None);
+
+        assert!(
+            result.is_err(),
+            "a write whose target directory is missing reported success"
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link was replaced by a regular file"
+        );
+        assert!(
+            !dir.path().join("missing").exists(),
+            "a directory was created"
+        );
+    }
+
+    #[test]
+    fn a_registry_link_whose_target_directory_refuses_the_temp_fails_and_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry_dir = dir.path().join("knewstuff3");
+        let target_dir = dir.path().join("registries");
+        fs::create_dir_all(&registry_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        let target = target_dir.join("colorschemes.knsregistry");
+        fs::write(&target, "old").unwrap();
+        let link = registry_dir.join("colorschemes.knsregistry");
+        std::os::unix::fs::symlink("../registries/colorschemes.knsregistry", &link).unwrap();
+        fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = write_registry_atomically(&link, "new", Some("old"));
+
+        fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            result.is_err(),
+            "a write beside a target in an unwritable directory reported success"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link was replaced by a regular file"
+        );
+        assert_eq!(entry_names(&target_dir), ["colorschemes.knsregistry"]);
+        assert_eq!(entry_names(&registry_dir), ["colorschemes.knsregistry"]);
+    }
+
+    #[test]
+    fn a_link_retargeted_before_the_rename_is_not_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.knsregistry");
+        let second = dir.path().join("second.knsregistry");
+        fs::write(&first, "same").unwrap();
+        fs::write(&second, "same").unwrap();
+        let link = dir.path().join("colorschemes.knsregistry");
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        // The write resolved `first` before another program moved the link.
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+
+        let result = ensure_unchanged(&link, &first, Some("same"));
+
+        assert!(
+            result.is_err(),
+            "a link retargeted after the resolve was written through"
+        );
+        assert_eq!(fs::read_to_string(&second).unwrap(), "same");
+    }
+
+    #[test]
+    fn a_registry_a_link_leads_to_that_changed_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("colorschemes.knsregistry");
+        fs::write(&target, "what another writer saved\n").unwrap();
+        let link = dir.path().join("linked.knsregistry");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let result = write_registry_atomically(
+            &link,
+            "what we are saving",
+            Some("what we read before the update"),
+        );
+
+        assert!(
+            result.is_err(),
+            "the write overwrote a concurrent change through the link: {}",
+            fs::read_to_string(&target).unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "what another writer saved\n"
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link was replaced by a regular file"
+        );
+    }
+
+    #[test]
+    fn a_registry_link_that_leads_to_itself_is_not_written_and_keeps_its_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("colorschemes.knsregistry");
+        std::os::unix::fs::symlink("colorschemes.knsregistry", &link).unwrap();
+
+        let result = write_registry_atomically(&link, "new", None);
+
+        assert!(result.is_err(), "a looping link was written through");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link was replaced by a regular file"
+        );
+    }
+
+    #[test]
+    fn a_registry_write_follows_as_many_links_as_the_kernel() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("link-0");
+        fs::write(&target, "old").unwrap();
+        for link in 1..=41 {
+            let next = format!("link-{}", link - 1);
+            std::os::unix::fs::symlink(next, dir.path().join(format!("link-{link}"))).unwrap();
+        }
+
+        assert_eq!(write_target(&dir.path().join("link-40")).unwrap(), target);
+        assert!(
+            write_target(&dir.path().join("link-41")).is_err(),
+            "a chain the kernel refuses to read was resolved"
+        );
+    }
+
+    /// A path that leads to no regular file is refused, never replaced: a
+    /// device, a directory, a FIFO or a socket.
+    #[test]
+    fn a_registry_write_refuses_a_path_that_is_no_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder.knsregistry");
+        fs::create_dir_all(&folder).unwrap();
+        let into_folder = dir.path().join("linked.knsregistry");
+        std::os::unix::fs::symlink(&folder, &into_folder).unwrap();
+        let fifo = dir.path().join("fifo.knsregistry");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let socket = dir.path().join("socket.knsregistry");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+        for path in [
+            folder.as_path(),
+            into_folder.as_path(),
+            fifo.as_path(),
+            socket.as_path(),
+            Path::new("/dev/null"),
+        ] {
+            assert!(
+                write_target(path).is_err(),
+                "a write would reach {}",
+                path.display()
+            );
+        }
+        for path in [folder.as_path(), into_folder.as_path(), socket.as_path()] {
+            let result = write_registry_atomically(path, "new", None);
+            assert!(result.is_err(), "a write replaced {}", path.display());
+        }
+
+        assert!(folder.is_dir(), "the directory was replaced");
+        assert!(into_folder.is_symlink(), "the link was replaced");
+        assert!(
+            fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo(),
+            "the FIFO was replaced"
+        );
+        assert!(
+            fs::symlink_metadata(&socket)
+                .unwrap()
+                .file_type()
+                .is_socket(),
+            "the socket was replaced"
+        );
+        assert_eq!(
+            entry_names(dir.path()),
+            [
+                "fifo.knsregistry",
+                "folder.knsregistry",
+                "linked.knsregistry",
+                "socket.knsregistry"
+            ],
+            "a temp file stayed beside a path no write may replace"
+        );
+        drop(listener);
+    }
+
     #[test]
     fn an_unread_registry_line_escapes_its_path() {
         let registry = Path::new("/r/forged\nWARN g-unread/colorschemes.knsregistry");
@@ -1408,6 +1937,7 @@ mod tests {
     fn the_registry_write_lines_escape_the_component_name() {
         let dir = tempfile::tempdir().unwrap();
         let registry = dir.path().join("colorschemes.knsregistry");
+        fs::write(dir.path().join("S.colors"), "old").unwrap();
         let update = AvailableUpdate::builder(
             InstalledComponent::new(
                 "Forged\nDEBUG g-written",
@@ -1510,12 +2040,11 @@ mod tests {
         assert!(own.contains("<version>3.0</version>"), "{own}");
     }
 
-    /// The name fallback never answers with an entry whose first line names
-    /// another install either: the update drops the moved spelling of this
-    /// install from that entry, keeps the other install's record, and appends
-    /// this install's own entry.
+    /// A line naming the old path of a moved data directory does not resolve
+    /// to the install, so an entry another install opens keeps it: the update
+    /// changes neither entry and appends this install's own record.
     #[test]
-    fn a_user_write_appends_beside_an_entry_naming_another_moved_install_first() {
+    fn a_user_write_keeps_a_moved_spellings_line_in_another_install_entry() {
         let dir = tempfile::tempdir().unwrap();
         let registry = dir.path().join("plasma-widgets.knsregistry");
         fs::write(
@@ -1555,8 +2084,8 @@ mod tests {
         assert!(other.contains("<id>111</id>"), "{other}");
         assert!(other.contains("<version>1.0</version>"), "{other}");
         assert!(
-            !other.contains("/moved/plasma/plasmoids/B"),
-            "the other install's entry kept this install's moved line: {other}"
+            other.contains("/moved/plasma/plasmoids/B"),
+            "the other install's entry lost this install's moved line: {other}"
         );
         let own = entry_of(&written, "/d/plasma/plasmoids/B");
         assert!(own.contains("<id>777</id>"), "{own}");
@@ -1570,30 +2099,33 @@ mod tests {
     fn a_user_write_loses_only_the_other_lines_record_of_this_install() {
         let dir = tempfile::tempdir().unwrap();
         let registry = dir.path().join("colorschemes.knsregistry");
+        let other = dir.path().join("Target.png");
+        let ours = dir.path().join("Target.colors");
+        fs::write(&other, "png").unwrap();
+        fs::write(&ours, "old").unwrap();
         fs::write(
             &registry,
-            r#"<?xml version="1.0" encoding="UTF-8"?>
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
 <hotnewstuffregistry>
   <stuff category="112">
     <name>Target</name>
     <version>1.0</version>
-    <installedfile>/home/u/target/Target.png</installedfile>
-    <installedfile>/home/u/target/Target.colors</installedfile>
+    <installedfile>{}</installedfile>
+    <installedfile>{}</installedfile>
     <uninstalledfile>/home/u/gone/Old.colors</uninstalledfile>
     <id>222</id>
   </stuff>
 </hotnewstuffregistry>
 "#,
+                other.display(),
+                ours.display()
+            ),
         )
         .unwrap();
         let none = utils::InstallDirs::default();
         let update = AvailableUpdate::builder(
-            InstalledComponent::new(
-                "Target",
-                "Target.colors",
-                ComponentType::ColorScheme,
-                PathBuf::from("/home/u/target/replacement"),
-            ),
+            InstalledComponent::new("Target", "Target.colors", ComponentType::ColorScheme, &ours),
             777,
             "2.0",
         )
@@ -1604,18 +2136,21 @@ mod tests {
 
         let written = fs::read_to_string(&registry).unwrap();
         assert_eq!(written.matches("<stuff ").count(), 2, "{written}");
-        let other = entry_of(&written, "/home/u/target/Target.png");
-        assert!(other.contains("<id>222</id>"), "{other}");
-        assert!(other.contains("<version>1.0</version>"), "{other}");
+        let entry = entry_of(&written, &other.display().to_string());
+        assert!(entry.contains("<id>222</id>"), "{entry}");
+        assert!(entry.contains("<version>1.0</version>"), "{entry}");
         assert!(
-            other.contains("<uninstalledfile>/home/u/gone/Old.colors</uninstalledfile>"),
-            "{other}"
+            entry.contains("<uninstalledfile>/home/u/gone/Old.colors</uninstalledfile>"),
+            "{entry}"
         );
         assert!(
-            !other.contains("/home/u/target/Target.colors"),
-            "the other entry kept this install's line: {other}"
+            !entry.contains(&ours.display().to_string()),
+            "the other entry kept this install's line: {entry}"
         );
-        let own = entry_of(&written, "/home/u/target/replacement");
+        let own = entry_of(
+            &written,
+            &format!("<installedfile>{}</installedfile>", ours.display()),
+        );
         assert!(own.contains("<id>777</id>"), "{own}");
         assert!(own.contains("<version>2.0</version>"), "{own}");
     }
@@ -3514,6 +4049,42 @@ mod tests {
         assert_eq!(user_map.get("org.example.theme").unwrap().version, "1.0");
     }
 
+    /// A `--system` run scans `/usr/share` alone, so a same-named widget under
+    /// another system root, which no update touches, lends it no release date.
+    #[test]
+    fn a_system_widgets_date_is_never_another_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let registry_dir = root.join("knewstuff3");
+        fs::create_dir_all(&registry_dir).unwrap();
+        let entry = |data_dir: &str, date: &str| {
+            format!(
+                r#"<stuff category="705"><name>X</name><version>2.0</version><installedfile>{data_dir}/plasma/plasmoids/X/metadata.json</installedfile><id>1</id><releasedate>{date}</releasedate></stuff>"#
+            )
+        };
+        fs::write(
+            registry_dir.join("plasmoids.knsregistry"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><hotnewstuffregistry>{}{}{}</hotnewstuffregistry>"#,
+                entry("/gone", "2026-10-01"),
+                entry(&root.display().to_string(), "2020-01-01"),
+                entry("/usr/share", "2026-10-02"),
+            ),
+        )
+        .unwrap();
+
+        let map = load_registry_map_trusting(
+            ComponentType::PlasmaWidget,
+            true,
+            &root.join("user-knewstuff3"),
+            std::slice::from_ref(&root),
+            |_| true,
+        )
+        .unwrap();
+
+        assert_eq!(map["X"].release_date, "2026-10-02");
+    }
+
     /// Two trusted system roots each holding a same-type, same-dir entry at a
     /// different version: the component's own root's entry answers the version
     /// read and its own root's registry is the write target.
@@ -3630,16 +4201,21 @@ mod tests {
 
             let log = fs::read_to_string(root.join("sudo.log")).unwrap();
             let lines: Vec<&str> = log.lines().collect();
-            assert_eq!(lines.len(), 3, "{log}");
+            assert_eq!(lines.len(), 4, "{log}");
             let temp = lines[0].strip_prefix("tee ").unwrap();
             assert_eq!(
                 Path::new(temp).parent(),
                 registry.parent(),
                 "the temp file is not in the registry's own directory: {log}"
             );
-            assert_eq!(lines[1], format!("chmod 640 {temp}"), "{log}");
             assert_eq!(
-                lines[2],
+                lines[1],
+                format!("chown --reference={} -- {temp}", registry.display()),
+                "{log}"
+            );
+            assert_eq!(lines[2], format!("chmod 640 {temp}"), "{log}");
+            assert_eq!(
+                lines[3],
                 format!("mv --no-target-directory -- {temp} {}", registry.display()),
                 "{log}"
             );
@@ -3733,6 +4309,565 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
+    }
+
+    /// A sandbox whose `sudo` logs its argv to `sudo.log` and whose `tee`
+    /// leaves the file write-only, as root's umask can leave a temp the run
+    /// cannot read; its `knewstuff3` directory exists. The guard keeps the
+    /// sandbox alive.
+    fn sudo_sandbox() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(root.join("knewstuff3")).unwrap();
+        let fake_bin = root.join("bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let sudo = fake_bin.join("sudo");
+        fs::write(
+            &sudo,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = -n ]; then shift; fi\n\
+                 printf '%s\\n' \"$*\" >> '{log}'\n\
+                 case \"$1\" in tee) shift; exec tee \"$@\";; esac\nexec \"$@\"\n",
+                log = root.join("sudo.log").display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&sudo, fs::Permissions::from_mode(0o755)).unwrap();
+        let tee = fake_bin.join("tee");
+        fs::write(
+            &tee,
+            "#!/bin/sh\ncat > \"$1\" || exit 1\nchmod 200 \"$1\" || exit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&tee, fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, root)
+    }
+
+    /// Runs `test` in a child inside `root`'s sandbox, and panics unless its
+    /// body ran to the end. The child's `PATH` resolves `sudo` to the sandbox's
+    /// fake, so no run of it can reach a real one.
+    fn run_sudo_child(test: &str, root: &Path) {
+        let fake_bin = root.join("bin");
+        assert!(
+            fake_bin.join("sudo").is_file(),
+            "no fake sudo in {}",
+            fake_bin.display()
+        );
+        let search = format!(
+            "{}:{}",
+            fake_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let resolved = std::process::Command::new("sh")
+            .args(["-c", "command -v sudo"])
+            .env_clear()
+            .env("PATH", &search)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&resolved.stdout).trim_end(),
+            fake_bin.join("sudo").display().to_string(),
+            "the child's PATH does not resolve sudo to the fake: {search}"
+        );
+        let filter = format!("registry::tests::{test}");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                filter.as_str(),
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", &search)
+            .env("HOME", root.join("home"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env(SUDO_CHILD, "1")
+            .env(SUDO_ROOT, root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && root.join("child-done").exists(),
+            "child failed ({}; body completed: {})\n--- stdout\n{}\n--- stderr\n{}",
+            output.status,
+            root.join("child-done").exists(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[test]
+    fn a_system_registry_write_flushes_a_temp_the_run_cannot_read() {
+        if std::env::var_os(SUDO_CHILD).is_some() {
+            let root = PathBuf::from(std::env::var(SUDO_ROOT).unwrap());
+            let registry = root.join("knewstuff3/colorschemes.knsregistry");
+            let done = root.join("child-done");
+
+            let none = utils::InstallDirs::default();
+            if let Err(e) =
+                update_registry_file(&registry, &system_scheme_update(&root), true, &none)
+            {
+                let log = fs::read_to_string(root.join("sudo.log")).unwrap_or_default();
+                panic!("the write failed: {}\n--- sudo log\n{log}", e.quoted());
+            }
+
+            let log = fs::read_to_string(root.join("sudo.log")).unwrap();
+            let lines: Vec<&str> = log.lines().collect();
+            assert_eq!(lines.len(), 4, "{log}");
+            let temp = lines[0].strip_prefix("tee ").unwrap();
+            assert_eq!(
+                Path::new(temp).parent(),
+                registry.parent(),
+                "the temp file is not in the registry's own directory: {log}"
+            );
+            assert_eq!(
+                lines[1],
+                format!("chown --reference={} -- {temp}", registry.display()),
+                "the temp's owner was not set before its mode: {log}"
+            );
+            assert_eq!(
+                lines[2],
+                format!("chmod 640 {temp}"),
+                "the temp's mode was not set before its content was flushed: {log}"
+            );
+            assert_eq!(
+                lines[3],
+                format!("mv --no-target-directory -- {temp} {}", registry.display()),
+                "{log}"
+            );
+            let written = fs::read_to_string(&registry).unwrap();
+            assert!(written.contains("<version>2.0</version>"), "{written}");
+            assert_eq!(
+                fs::metadata(&registry).unwrap().mode() & 0o777,
+                0o640,
+                "the original mode was not kept"
+            );
+            fs::write(done, b"ok").unwrap();
+            return;
+        }
+
+        let (_dir, root) = sudo_sandbox();
+        let registry = root.join("knewstuff3/colorschemes.knsregistry");
+        fs::write(&registry, system_registry(&root)).unwrap();
+        fs::set_permissions(&registry, fs::Permissions::from_mode(0o640)).unwrap();
+
+        run_sudo_child(
+            "a_system_registry_write_flushes_a_temp_the_run_cannot_read",
+            &root,
+        );
+    }
+
+    #[test]
+    fn a_system_registry_that_vanished_is_created_readable() {
+        if std::env::var_os(SUDO_CHILD).is_some() {
+            let root = PathBuf::from(std::env::var(SUDO_ROOT).unwrap());
+            let registry = root.join("knewstuff3/colorschemes.knsregistry");
+            let done = root.join("child-done");
+
+            let none = utils::InstallDirs::default();
+            if let Err(e) =
+                update_registry_file(&registry, &system_scheme_update(&root), true, &none)
+            {
+                let log = fs::read_to_string(root.join("sudo.log")).unwrap_or_default();
+                panic!("the write failed: {}\n--- sudo log\n{log}", e.quoted());
+            }
+
+            let log = fs::read_to_string(root.join("sudo.log")).unwrap();
+            let lines: Vec<&str> = log.lines().collect();
+            assert_eq!(lines.len(), 3, "{log}");
+            let temp = lines[0].strip_prefix("tee ").unwrap();
+            assert_eq!(
+                lines[1],
+                format!("chmod 644 {temp}"),
+                "a registry created from nothing was not given the shared mode: {log}"
+            );
+            assert_eq!(
+                fs::metadata(&registry).unwrap().mode() & 0o777,
+                0o644,
+                "a created registry is not readable to the user"
+            );
+            let written = fs::read_to_string(&registry).unwrap();
+            assert!(written.contains("<version>2.0</version>"), "{written}");
+            fs::write(done, b"ok").unwrap();
+            return;
+        }
+
+        let (_dir, root) = sudo_sandbox();
+        run_sudo_child("a_system_registry_that_vanished_is_created_readable", &root);
+    }
+
+    /// A system registry that became a link after the trust check is left
+    /// alone through sudo: no privileged command runs, the link and the file
+    /// it leads to keep their bytes, and the refusal is the changed line. A
+    /// directory in a registry's place is refused before any command too.
+    #[test]
+    fn a_system_registry_that_became_a_link_is_not_replaced_through_sudo() {
+        if std::env::var_os(SUDO_CHILD).is_some() {
+            let root = PathBuf::from(std::env::var(SUDO_ROOT).unwrap());
+            let registry_dir = root.join("knewstuff3");
+            let registry = registry_dir.join("colorschemes.knsregistry");
+            let done = root.join("child-done");
+            let before = fs::read_to_string(&registry).unwrap();
+
+            let none = utils::InstallDirs::default();
+            let result = update_registry_file(&registry, &system_scheme_update(&root), true, &none);
+            let folder = root.join("folder.knsregistry");
+            fs::create_dir_all(&folder).unwrap();
+            let folder_result = write_registry(&folder, "new", None, true);
+
+            let log = fs::read_to_string(root.join("sudo.log")).unwrap_or_default();
+            let error = result.expect_err("a linked system registry was written");
+            assert!(
+                error
+                    .to_string()
+                    .contains("changed by another program during the update"),
+                "the refusal draws no changed line: {error}"
+            );
+            assert!(folder_result.is_err(), "a directory was written over");
+            assert!(
+                log.is_empty(),
+                "a privileged command ran for a linked registry or a directory: {log}"
+            );
+            assert_eq!(fs::read_to_string(root.join("elsewhere")).unwrap(), before);
+            assert!(
+                fs::symlink_metadata(&registry)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "the link was replaced"
+            );
+            assert_eq!(entry_names(&registry_dir), ["colorschemes.knsregistry"]);
+            fs::write(done, b"ok").unwrap();
+            return;
+        }
+
+        let (_dir, root) = sudo_sandbox();
+        fs::write(root.join("elsewhere"), system_registry(&root)).unwrap();
+        std::os::unix::fs::symlink(
+            root.join("elsewhere"),
+            root.join("knewstuff3/colorschemes.knsregistry"),
+        )
+        .unwrap();
+
+        run_sudo_child(
+            "a_system_registry_that_became_a_link_is_not_replaced_through_sudo",
+            &root,
+        );
+    }
+
+    /// The root arm of [`write_registry`] leaves a linked system registry alone
+    /// too. A user namespace gives the child an effective uid 0 without root,
+    /// so a normal user runs this test.
+    #[test]
+    fn a_root_run_does_not_write_a_system_registry_through_a_link() {
+        const ROOT_CHILD: &str = "PLASMOID_UPDATER_ROOT_TEST_CHILD";
+        const ROOT_DIR: &str = "PLASMOID_UPDATER_ROOT_TEST_DIR";
+
+        if std::env::var_os(ROOT_CHILD).is_some() {
+            let root = PathBuf::from(std::env::var(ROOT_DIR).unwrap());
+            let registry_dir = root.join("knewstuff3");
+            let registry = registry_dir.join("colorschemes.knsregistry");
+            let done = root.join("child-done");
+
+            assert!(
+                privilege::is_root(),
+                "the user namespace did not map the run to root"
+            );
+            assert!(
+                std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path)
+                    .next()
+                    .is_some_and(|first| first.join("sudo").is_file())),
+                "the sandbox's fake sudo is not first on PATH"
+            );
+
+            let result = write_registry(&registry, "new", Some("old"), true);
+
+            assert!(
+                result.is_err(),
+                "a root run wrote through a linked system registry"
+            );
+            assert_eq!(fs::read_to_string(root.join("elsewhere")).unwrap(), "old");
+            assert!(
+                fs::symlink_metadata(&registry)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "the link was replaced"
+            );
+            assert_eq!(entry_names(&registry_dir), ["colorschemes.knsregistry"]);
+            fs::write(done, b"ok").unwrap();
+            return;
+        }
+
+        let probe = std::process::Command::new("unshare")
+            .args(["-Ur", "true"])
+            .output();
+        let Ok(probe) = probe else {
+            eprintln!("skipped: no unshare to give the run an effective uid 0");
+            return;
+        };
+        if !probe.status.success() {
+            eprintln!("skipped: this host refuses unprivileged user namespaces");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let registry_dir = root.join("knewstuff3");
+        fs::create_dir_all(&registry_dir).unwrap();
+        fs::write(root.join("elsewhere"), "old").unwrap();
+        std::os::unix::fs::symlink(
+            root.join("elsewhere"),
+            registry_dir.join("colorschemes.knsregistry"),
+        )
+        .unwrap();
+        let fake_bin = root.join("bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let sudo = fake_bin.join("sudo");
+        fs::write(&sudo, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&sudo, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let output = std::process::Command::new("unshare")
+            .arg("-Ur")
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "registry::tests::a_root_run_does_not_write_a_system_registry_through_a_link",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    fake_bin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .env("HOME", root.join("home"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env(ROOT_CHILD, "1")
+            .env(ROOT_DIR, &root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && root.join("child-done").exists(),
+            "child failed ({}; body completed: {})\n--- stdout\n{}\n--- stderr\n{}",
+            output.status,
+            root.join("child-done").exists(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    /// A `--system` temp that cannot be flushed is never renamed: the write
+    /// fails with the registry untouched, after the owner and mode steps.
+    #[test]
+    fn a_system_registry_temp_that_cannot_be_flushed_is_not_renamed() {
+        if std::env::var_os(SUDO_CHILD).is_some() {
+            let root = PathBuf::from(std::env::var(SUDO_ROOT).unwrap());
+            let registry_dir = root.join("knewstuff3");
+            let registry = registry_dir.join("colorschemes.knsregistry");
+            let done = root.join("child-done");
+
+            let result = write_registry(&registry, "new", Some("old"), true);
+
+            let log = fs::read_to_string(root.join("sudo.log")).unwrap_or_default();
+            let steps: Vec<&str> = log
+                .lines()
+                .filter_map(|line| line.split(' ').next())
+                .collect();
+            assert!(
+                result.is_err(),
+                "a temp the run cannot flush was renamed: {log}"
+            );
+            assert_eq!(
+                steps,
+                ["tee", "chown", "chmod", "rm"],
+                "the write ran past the failed flush: {log}"
+            );
+            assert_eq!(fs::read_to_string(&registry).unwrap(), "old");
+            assert_eq!(
+                entry_names(&registry_dir),
+                ["colorschemes.knsregistry"],
+                "a temp file stayed: {log}"
+            );
+            fs::write(done, b"ok").unwrap();
+            return;
+        }
+
+        let (_dir, root) = sudo_sandbox();
+        // The temp stays unreadable, so the open the fsync needs fails.
+        let chmod = root.join("bin/chmod");
+        fs::write(&chmod, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&chmod, fs::Permissions::from_mode(0o755)).unwrap();
+        let tee = root.join("bin/tee");
+        fs::write(&tee, "#!/bin/sh\numask 577\ncat > \"$1\"\n").unwrap();
+        fs::write(root.join("knewstuff3/colorschemes.knsregistry"), "old").unwrap();
+
+        run_sudo_child(
+            "a_system_registry_temp_that_cannot_be_flushed_is_not_renamed",
+            &root,
+        );
+    }
+
+    /// A failed owner copy fails the write with the registry untouched: the
+    /// temp never reaches the rename.
+    #[test]
+    fn a_system_registry_write_whose_owner_copy_fails_is_not_renamed() {
+        if std::env::var_os(SUDO_CHILD).is_some() {
+            let root = PathBuf::from(std::env::var(SUDO_ROOT).unwrap());
+            let registry_dir = root.join("knewstuff3");
+            let registry = registry_dir.join("colorschemes.knsregistry");
+            let done = root.join("child-done");
+            let before = fs::read_to_string(&registry).unwrap();
+
+            let none = utils::InstallDirs::default();
+            let result = update_registry_file(&registry, &system_scheme_update(&root), true, &none);
+
+            let log = fs::read_to_string(root.join("sudo.log")).unwrap_or_default();
+            let steps: Vec<&str> = log
+                .lines()
+                .filter_map(|line| line.split(' ').next())
+                .collect();
+            assert!(
+                result.is_err(),
+                "a write whose owner copy failed reported success: {log}"
+            );
+            assert_eq!(
+                steps,
+                ["tee", "chown", "rm"],
+                "the write ran past the failed owner copy: {log}"
+            );
+            assert_eq!(fs::read_to_string(&registry).unwrap(), before);
+            assert_eq!(
+                entry_names(&registry_dir),
+                ["colorschemes.knsregistry"],
+                "a temp file stayed: {log}"
+            );
+            fs::write(done, b"ok").unwrap();
+            return;
+        }
+
+        let (_dir, root) = sudo_sandbox();
+        let registry = root.join("knewstuff3/colorschemes.knsregistry");
+        fs::write(&registry, system_registry(&root)).unwrap();
+        fs::set_permissions(&registry, fs::Permissions::from_mode(0o640)).unwrap();
+        let chown = root.join("bin/chown");
+        fs::write(&chown, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&chown, fs::Permissions::from_mode(0o755)).unwrap();
+
+        run_sudo_child(
+            "a_system_registry_write_whose_owner_copy_fails_is_not_renamed",
+            &root,
+        );
+    }
+
+    /// A write that targets the registry path itself never replaces a link
+    /// there: the arm's target is the registry, not whatever it leads to.
+    #[test]
+    fn a_system_registry_that_became_a_link_is_not_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere");
+        fs::write(&target, "old").unwrap();
+        let registry = dir.path().join("colorschemes.knsregistry");
+        std::os::unix::fs::symlink(&target, &registry).unwrap();
+
+        let result = replace_registry(&registry, &registry, "new", Some("old"));
+
+        assert!(result.is_err(), "a system write followed a link");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
+        assert_eq!(fs::read_link(&registry).unwrap(), target);
+    }
+
+    /// A registry swapped for a link while the write runs is left alone too:
+    /// the fake `tee` moves it aside and links it to another file mid-write.
+    #[test]
+    fn a_system_registry_swapped_for_a_link_during_the_write_is_not_replaced() {
+        if std::env::var_os(SUDO_CHILD).is_some() {
+            let root = PathBuf::from(std::env::var(SUDO_ROOT).unwrap());
+            let registry_dir = root.join("knewstuff3");
+            let registry = registry_dir.join("colorschemes.knsregistry");
+            let done = root.join("child-done");
+            let before = fs::read_to_string(&registry).unwrap();
+
+            let result = write_registry(&registry, "new", Some(&before), true);
+
+            assert!(
+                result.is_err(),
+                "a registry swapped for a link was written through"
+            );
+            assert_eq!(fs::read_to_string(root.join("aside")).unwrap(), before);
+            assert!(
+                fs::symlink_metadata(&registry)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "the link was replaced"
+            );
+            assert_eq!(entry_names(&registry_dir), ["colorschemes.knsregistry"]);
+            fs::write(done, b"ok").unwrap();
+            return;
+        }
+
+        let (_dir, root) = sudo_sandbox();
+        let registry = root.join("knewstuff3/colorschemes.knsregistry");
+        fs::write(&registry, system_registry(&root)).unwrap();
+        fs::set_permissions(&registry, fs::Permissions::from_mode(0o640)).unwrap();
+        let tee = root.join("bin/tee");
+        fs::write(
+            &tee,
+            format!(
+                "#!/bin/sh\nmv '{registry}' '{aside}' && ln -s '{aside}' '{registry}' \
+                 && cat > \"$1\"\n",
+                registry = registry.display(),
+                aside = root.join("aside").display()
+            ),
+        )
+        .unwrap();
+
+        run_sudo_child(
+            "a_system_registry_swapped_for_a_link_during_the_write_is_not_replaced",
+            &root,
+        );
+    }
+
+    #[test]
+    fn a_system_registry_that_is_a_link_is_not_an_update_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let registry_dir = root.join("knewstuff3");
+        fs::create_dir_all(&registry_dir).unwrap();
+        let target = root.join("window-decorations.knsregistry");
+        fs::write(&target, system_registry(&root)).unwrap();
+        let registry = registry_dir.join("colorschemes.knsregistry");
+        std::os::unix::fs::symlink(&target, &registry).unwrap();
+        let component = system_scheme_update(&root).installed;
+
+        // The real trust check refuses a symlink (paths::system_path_trust); a
+        // tempdir root cannot pass its ownership check, so the seam's stand-in
+        // carries the symlink rule.
+        let trusted = |path: &Path| !path.is_symlink();
+        let user_knewstuff = root.join("user-knewstuff3");
+        assert_eq!(
+            registry_target_trusting(
+                &component,
+                std::slice::from_ref(&root),
+                &user_knewstuff,
+                trusted
+            ),
+            None,
+            "a linked system registry named an update target"
+        );
+        let map = load_registry_map_trusting(
+            ComponentType::ColorScheme,
+            true,
+            &user_knewstuff,
+            std::slice::from_ref(&root),
+            trusted,
+        )
+        .unwrap();
+        assert!(map.is_empty(), "a linked system registry was read: {map:?}");
     }
 
     #[test]
@@ -3832,5 +4967,258 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             "what another writer saved\n"
         );
+    }
+
+    /// No link beside the registry is written through either: one at the
+    /// temp's own name, which `tee` would follow, or the registry's directory
+    /// itself, which the rename would land outside. Neither runs a privileged
+    /// command, and the registry and the link's target keep their bytes.
+    #[test]
+    fn a_system_write_follows_no_link_at_its_temp_or_its_directory() {
+        if std::env::var_os(SUDO_CHILD).is_some() {
+            let root = PathBuf::from(std::env::var(SUDO_ROOT).unwrap());
+            let registry_dir = root.join("knewstuff3");
+            let registry = registry_dir.join("colorschemes.knsregistry");
+            let temp = registry_dir.join(format!(
+                ".colorschemes.knsregistry.tmp-{}",
+                std::process::id()
+            ));
+            std::os::unix::fs::symlink(root.join("victim"), &temp).unwrap();
+            let linked_dir = root.join("linked");
+            std::os::unix::fs::symlink(&registry_dir, &linked_dir).unwrap();
+
+            let at_temp = write_registry(&registry, "new", Some("old"), true);
+            if fs::symlink_metadata(&temp).is_ok() {
+                fs::remove_file(&temp).unwrap();
+            }
+            // A link to nothing: `tee` would create the file it names.
+            std::os::unix::fs::symlink(root.join("nowhere"), &temp).unwrap();
+            let at_dangling_temp = write_registry(&registry, "new", Some("old"), true);
+            if fs::symlink_metadata(&temp).is_ok() {
+                fs::remove_file(&temp).unwrap();
+            }
+            let in_linked_dir = write_registry(
+                &linked_dir.join("colorschemes.knsregistry"),
+                "new",
+                Some("old"),
+                true,
+            );
+
+            let log = fs::read_to_string(root.join("sudo.log")).unwrap_or_default();
+            assert!(
+                at_temp.is_err(),
+                "a write went through a link at its temp: {log}"
+            );
+            assert!(
+                at_dangling_temp.is_err() && !root.join("nowhere").exists(),
+                "a write went through a dangling link at its temp: {log}"
+            );
+            assert!(
+                in_linked_dir.is_err(),
+                "a write followed its directory: {log}"
+            );
+            assert!(
+                log.is_empty(),
+                "a privileged command ran for a refused write: {log}"
+            );
+            assert_eq!(fs::read_to_string(root.join("victim")).unwrap(), "precious");
+            assert_eq!(fs::read_to_string(&registry).unwrap(), "old");
+            fs::write(root.join("child-done"), b"ok").unwrap();
+            return;
+        }
+
+        let (_dir, root) = sudo_sandbox();
+        fs::write(root.join("victim"), "precious").unwrap();
+        fs::write(root.join("knewstuff3/colorschemes.knsregistry"), "old").unwrap();
+        run_sudo_child(
+            "a_system_write_follows_no_link_at_its_temp_or_its_directory",
+            &root,
+        );
+    }
+
+    /// A failed system write removes its temp as root: the run that made it
+    /// through sudo may not write the registry's directory itself.
+    #[test]
+    fn a_failed_system_write_removes_its_temp_through_sudo() {
+        if std::env::var_os(SUDO_CHILD).is_some() {
+            let root = PathBuf::from(std::env::var(SUDO_ROOT).unwrap());
+            let registry_dir = root.join("knewstuff3");
+            let registry = registry_dir.join("colorschemes.knsregistry");
+
+            let result = write_registry(&registry, "new", Some("read before"), true);
+
+            let log = fs::read_to_string(root.join("sudo.log")).unwrap();
+            assert!(result.is_err(), "a changed registry was replaced: {log}");
+            assert_eq!(
+                log.lines().last().and_then(|line| line.split(' ').next()),
+                Some("rm"),
+                "the temp was not removed through sudo: {log}"
+            );
+            assert_eq!(fs::read_to_string(&registry).unwrap(), "old");
+            assert_eq!(entry_names(&registry_dir), ["colorschemes.knsregistry"]);
+            fs::write(root.join("child-done"), b"ok").unwrap();
+            return;
+        }
+
+        let (_dir, root) = sudo_sandbox();
+        fs::write(root.join("knewstuff3/colorschemes.knsregistry"), "old").unwrap();
+        run_sudo_child("a_failed_system_write_removes_its_temp_through_sudo", &root);
+    }
+
+    /// A failed system write whose temp removal fails too names the temp it
+    /// could not remove in one warning, and the caller still gets the write's
+    /// own error.
+    #[test]
+    fn a_failed_system_write_whose_temp_removal_fails_names_the_temp() {
+        if std::env::var_os(SUDO_CHILD).is_some() {
+            let root = PathBuf::from(std::env::var(SUDO_ROOT).unwrap());
+            let registry_dir = root.join("knewstuff3");
+            let registry = registry_dir.join("colorschemes.knsregistry");
+            let temp = registry_dir.join(format!(
+                ".colorschemes.knsregistry.tmp-{}",
+                std::process::id()
+            ));
+
+            let mut outcome = None;
+            let lines = crate::testutil::logs::captured_logs_while(|| {
+                outcome = Some(write_registry(&registry, "new", Some("read before"), true));
+            });
+            let error = outcome
+                .expect("the write did not run")
+                .expect_err("a changed registry was replaced")
+                .to_string();
+            assert_eq!(
+                error,
+                format!(
+                    "{}: changed by another program during the update",
+                    registry.display()
+                ),
+                "the caller did not get the write's own error"
+            );
+            let expected =
+                format!("registry: failed to remove {temp:?}: sudo command failed: rm refused");
+            assert_eq!(
+                naming(&lines, &format!("{temp:?}")),
+                [&expected],
+                "the failed temp removal drew no warning naming the temp"
+            );
+            fs::write(root.join("child-done"), b"ok").unwrap();
+            return;
+        }
+
+        let (_dir, root) = sudo_sandbox();
+        fs::write(root.join("knewstuff3/colorschemes.knsregistry"), "old").unwrap();
+        let rm = root.join("bin/rm");
+        fs::write(&rm, "#!/bin/sh\nprintf '%s\\n' 'rm refused' >&2\nexit 1\n").unwrap();
+        fs::set_permissions(&rm, fs::Permissions::from_mode(0o755)).unwrap();
+        run_sudo_child(
+            "a_failed_system_write_whose_temp_removal_fails_names_the_temp",
+            &root,
+        );
+    }
+
+    /// The root arm puts the registry's owner and group on the temp before the
+    /// rename. One mapped uid and gid cannot show the copied ownership, so the
+    /// syscall trace does: an `fchown` on the temp before its `fchmod`.
+    #[test]
+    fn a_root_run_copies_the_registrys_owner_before_the_mode() {
+        const ROOT_CHILD: &str = "PLASMOID_UPDATER_ROOT_TEST_CHILD";
+        const ROOT_DIR: &str = "PLASMOID_UPDATER_ROOT_TEST_DIR";
+
+        if std::env::var_os(ROOT_CHILD).is_some() {
+            let root = PathBuf::from(std::env::var(ROOT_DIR).unwrap());
+            let registry = root.join("knewstuff3/colorschemes.knsregistry");
+            let done = root.join("child-done");
+
+            assert!(
+                privilege::is_root(),
+                "the user namespace did not map the run to root"
+            );
+            write_registry(&registry, "new", Some("old"), true).unwrap();
+            assert_eq!(fs::read_to_string(&registry).unwrap(), "new");
+            fs::write(done, b"ok").unwrap();
+            return;
+        }
+
+        let probe = std::process::Command::new("unshare")
+            .args(["-Ur", "true"])
+            .output();
+        let Ok(probe) = probe else {
+            eprintln!("skipped: no unshare to give the run an effective uid 0");
+            return;
+        };
+        if !probe.status.success() {
+            eprintln!("skipped: this host refuses unprivileged user namespaces");
+            return;
+        }
+        let probe = std::process::Command::new("strace")
+            .args(["-o", "/dev/null", "true"])
+            .output();
+        let Ok(probe) = probe else {
+            eprintln!("skipped: no strace to trace the root arm's syscalls");
+            return;
+        };
+        if !probe.status.success() {
+            eprintln!("skipped: this host refuses strace");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(root.join("knewstuff3")).unwrap();
+        fs::write(root.join("knewstuff3/colorschemes.knsregistry"), "old").unwrap();
+        let fake_bin = root.join("bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let sudo = fake_bin.join("sudo");
+        fs::write(&sudo, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&sudo, fs::Permissions::from_mode(0o755)).unwrap();
+        let trace = root.join("trace.log");
+
+        let output = std::process::Command::new("strace")
+            .args(["-f", "-e", "trace=fchown,fchmod", "-o"])
+            .arg(&trace)
+            .arg("unshare")
+            .arg("-Ur")
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "registry::tests::a_root_run_copies_the_registrys_owner_before_the_mode",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    fake_bin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .env("HOME", root.join("home"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env(ROOT_CHILD, "1")
+            .env(ROOT_DIR, &root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && root.join("child-done").exists(),
+            "child failed ({}; body completed: {})\n--- stdout\n{}\n--- stderr\n{}",
+            output.status,
+            root.join("child-done").exists(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+
+        let log = fs::read_to_string(&trace).unwrap();
+        let copied = log
+            .lines()
+            .position(|line| line.contains("fchown(") && line.contains(", 0, 0)"))
+            .unwrap_or_else(|| panic!("the temp's owner was not copied: {log}"));
+        let mode = log
+            .lines()
+            .position(|line| line.contains("fchmod("))
+            .unwrap_or_else(|| panic!("the temp's mode was not set: {log}"));
+        assert!(copied < mode, "the owner was copied after the mode: {log}");
     }
 }

@@ -150,3 +150,52 @@ fn an_installed_marker_never_offers_the_older_store_version() {
         "the refused downgrade rewrote the installed version: {metadata}"
     );
 }
+
+/// A registry entry that reaches a widget by the path its data directory had
+/// before a move, or through a `..` step, stays beside the update's own with
+/// its old date: the installed version is not offered again, or every run
+/// would download and reinstall it.
+#[test]
+fn an_update_beside_an_entry_naming_no_component_is_offered_once() {
+    if let Some(child) = common::child() {
+        let installed = update(&config(&child.store_url), &Quiet).unwrap();
+        assert_eq!(installed.succeeded.len(), 1, "{installed:?}");
+
+        let again = check(&config(&child.store_url), &()).unwrap();
+        assert!(again.available_updates.is_empty(), "{again:?}");
+        child.done();
+        return;
+    }
+
+    for plasmoids in [
+        |_: &Sandbox| "/home/gone/.local/share/plasma/plasmoids".to_string(),
+        |sandbox: &Sandbox| format!("{}/plasma/plasmoids/x/..", sandbox.data_home().display()),
+    ] {
+        let sandbox = Sandbox::new();
+        let store = update_fixture(&sandbox, "1.0", "2.0");
+        let registry = sandbox.data_home().join("knewstuff3/plasmoids.knsregistry");
+        std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
+        std::fs::write(
+            &registry,
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="{WIDGET_TYPE_ID}">
+    <name>{WIDGET_NAME}</name>
+    <version>1.0</version>
+    <installedfile>{}/{WIDGET_DIR}/metadata.json</installedfile>
+    <id>{WIDGET_STORE_ID}</id>
+    <releasedate>2024-05-01</releasedate>
+  </stuff>
+</hotnewstuffregistry>
+"#,
+                plasmoids(&sandbox)
+            ),
+        )
+        .unwrap();
+        sandbox.run_child(
+            "an_update_beside_an_entry_naming_no_component_is_offered_once",
+            store.url(),
+        );
+    }
+}

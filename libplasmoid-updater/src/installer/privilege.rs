@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     os::unix::{fs::PermissionsExt as _, process::CommandExt as _},
     path::Path,
     process::Command,
@@ -594,6 +594,22 @@ fn write_via_sudo_tee(path: &Path, content: &[u8]) -> Result<(), ComponentFailur
         .map_or(Ok(()), Err)
         .map_err(|e| ComponentFailure::io(FailureKind::Install, path, e))?;
     Ok(())
+}
+
+/// Gives `path` the owner and group of `reference_path` as root, whatever
+/// either path looks like.
+pub(crate) fn copy_owner_as_root(
+    reference_path: &Path,
+    path: &Path,
+) -> Result<(), ComponentFailure> {
+    let mut reference = OsString::from("--reference=");
+    reference.push(reference_path.as_os_str());
+    run_sudo_os(&[
+        OsStr::new("chown"),
+        &reference,
+        OsStr::new("--"),
+        path.as_os_str(),
+    ])
 }
 
 /// Sets a file's permission bits as root, whatever the path looks like.

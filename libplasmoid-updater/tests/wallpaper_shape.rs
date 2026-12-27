@@ -2696,3 +2696,33 @@ fn a_record_left_beside_the_wallpapers_folder_is_found_without_a_registry_entry(
     );
     assert!(!record.exists(), "the record survived the repair");
 }
+
+/// An entry reaching the wallpaper through a `..` step names no component, so
+/// the update keeps it, and the version read after the install is the one the
+/// update recorded, not that entry's.
+#[test]
+fn an_entry_spelled_with_a_parent_step_before_the_listed_one_fails_no_update() {
+    if let Some(child) = common::child() {
+        updates_once(child);
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let dir = install_package(&sandbox);
+    let climbing = format!("{}/X/../{WALLPAPER_DIR}/*", wallpapers(&sandbox).display());
+    register_entries(
+        &sandbox,
+        &[
+            (WALLPAPER_ID, WALLPAPER_NAME, vec![climbing.clone()]),
+            (
+                WALLPAPER_ID,
+                WALLPAPER_NAME,
+                vec![format!("{}/*", dir.display())],
+            ),
+        ],
+    );
+    sandbox.run_child(
+        "an_entry_spelled_with_a_parent_step_before_the_listed_one_fails_no_update",
+        &start_store("forest.png", PNG_2X1.to_vec()),
+    );
+    assert_eq!(registry_entries(&sandbox)[0].files, [climbing]);
+}

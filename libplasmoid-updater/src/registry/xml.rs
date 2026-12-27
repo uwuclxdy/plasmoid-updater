@@ -95,17 +95,12 @@ pub(super) struct NewEntry<'a> {
 
 /// Fields to update in a registry entry.
 pub(super) struct UpdateFields<'a> {
-    pub directory_name: &'a str,
     pub component_type: ComponentType,
     pub content_id: u64,
     pub new_version: &'a str,
     pub download_url: &'a str,
     pub installed_path: &'a Path,
     pub release_date: &'a str,
-    /// Whether a unique directory-name match may select the entry when no
-    /// `installedfile` names the install path: true for a user write, false for
-    /// a `--system` write, which must never pick an entry by name.
-    pub name_fallback: bool,
     /// Where the component's type sits, which every `installedfile` is
     /// resolved against.
     pub install_dirs: &'a utils::InstallDirs,
@@ -405,29 +400,24 @@ impl Target {
 /// the entry of a component another line names. An entry whose first line
 /// names another install answers no update of this one, whatever a later line
 /// names: the update appends its own record and drops that later line. Of
-/// several entries naming the install, the first does. When none does and
-/// `name_fallback` is set (a user write), the entry of this registry whose
-/// first `installedfile` names `directory_name` as a path segment answers
-/// instead, provided every `installedfile` naming it without a `..` step names
-/// one install, the folder of that name it runs through, and that install is
-/// this one or no component of this run: that repairs records made under
-/// spellings normalization cannot fold, such as a moved or symlinked data
-/// directory. Entries naming two different installs are ambiguous, and
-/// appending a record beats guessing which one is stale. A `--system` write
-/// never falls back.
-/// `uninstalledfile` records files a component removed, so it never names the
-/// entry an update belongs to.
+/// several entries naming the install, the first does. An entry naming a
+/// spelling of the install that does not resolve to it, such as the old path
+/// of a moved data directory, is no target: the update appends its own record
+/// beside it. `uninstalledfile` records files a component removed, so it never
+/// names the entry an update belongs to.
 ///
-/// Every other `installedfile` resolving to the install root, or naming the
-/// install the fallback matched, records the same install again: the rewrite
-/// drops an entry all of whose lines do, and drops such a line from any other
-/// entry unless it opens that entry. The opening line says whose store id the
-/// entry holds, so without it the entry's next install would answer to the id
-/// recorded for this one; every reader takes the first entry naming an
-/// install, so the line that stays answers nothing.
+/// Every other `installedfile` resolving to the install root records the same
+/// install again: the rewrite drops an entry all of whose lines do, and drops
+/// such a line from any other entry unless it opens that entry. The opening
+/// line says whose store id the entry holds, so without it the entry's next
+/// install would answer to the id recorded for this one; every reader takes
+/// the first entry naming an install, so the line that stays answers nothing.
 fn find_target(xml: &str, fields: &UpdateFields<'_>) -> Result<Option<Target>> {
     let resolve = |file: &str| utils::normalize_installed_path(file, fields.install_dirs);
-    let wanted = resolve(&fields.installed_path.to_string_lossy());
+    // The install's own path, keyed as discovery keys it: the `/*` suffix is
+    // KNewStuff's spelling of a directory entry, never part of a component
+    // path, which may itself end in a folder named `*`.
+    let wanted = utils::normalize_path(&fields.install_dirs.resolve(fields.installed_path));
     let entries = installed_files_by_entry(xml)?;
 
     let listed = entries.iter().enumerate().find_map(|(entry, files)| {
@@ -438,23 +428,13 @@ fn find_target(xml: &str, fields: &UpdateFields<'_>) -> Result<Option<Target>> {
             .filter(|(_, file)| !has_parent_step(file) && resolve(file) == wanted)
             .map(|(index, _)| (entry, index))
     });
-    let fallback = if listed.is_some() || !fields.name_fallback {
-        None
-    } else {
-        name_fallback(&entries, fields)
-    };
-    let found = listed.or_else(|| fallback.as_ref().map(|(entry, index, _)| (*entry, *index)));
-    let Some((entry, index)) = found else {
+    let Some((entry, index)) = listed else {
         return Ok(None);
     };
-    let fallback_install = fallback.map(|(_, _, install)| install);
 
-    let same = |file: &str| {
-        resolve(file) == wanted
-            || fallback_install.as_ref().is_some_and(|install| {
-                named_install(file, fields.directory_name).as_ref() == Some(install)
-            })
-    };
+    // A line with a `..` step records no component to discovery, which
+    // refuses it, so the update drops none from another entry.
+    let same = |file: &str| !has_parent_step(file) && resolve(file) == wanted;
     let mut target = Target {
         entry: Some(entry),
         file: Some(index + 1),
@@ -482,79 +462,27 @@ fn find_target(xml: &str, fields: &UpdateFields<'_>) -> Result<Option<Target>> {
     Ok(Some(target))
 }
 
-/// The entry line that records the install the name fallback resolves, and the
-/// install, when one entry's first `installedfile` names it.
-fn name_fallback(
-    entries: &[Vec<String>],
-    fields: &UpdateFields<'_>,
-) -> Option<(usize, usize, PathBuf)> {
-    let install = name_fallback_install(entries, fields)?;
-    entries.iter().enumerate().find_map(|(entry, files)| {
-        let (index, file) = files
-            .iter()
-            .enumerate()
-            .find(|(_, file)| !file.is_empty())?;
-        (!has_parent_step(file)
-            && named_install(file, fields.directory_name).as_ref() == Some(&install))
-        .then(|| (entry, index, install.clone()))
-    })
-}
-
-/// The install every `installedfile` naming `directory_name` names, those
-/// holding a `..` step aside, when they agree on one and it is this update's
-/// own or no component of this run: a same-named component under another
-/// install folder keeps its record.
-fn name_fallback_install(entries: &[Vec<String>], fields: &UpdateFields<'_>) -> Option<PathBuf> {
-    let mut install: Option<PathBuf> = None;
-    for file in entries.iter().flatten() {
-        let Some(named) = named_install(file, fields.directory_name) else {
-            continue;
-        };
-        if has_parent_step(file) {
-            continue;
-        }
-        match &install {
-            Some(known) if *known != named => return None,
-            Some(_) => {}
-            None => install = Some(named),
-        }
-    }
-    install.filter(|install| {
-        *install == utils::normalize_path(fields.installed_path)
-            || !fields.install_dirs.holds(install)
-    })
-}
-
 /// The document with every line recording `fields`' install dropped from an
 /// entry whose first `installedfile` names another install, or `None` when no
 /// line records it there: the entry keeps its own record and fields, and the
 /// caller appends this install's own.
 ///
 /// Only a line discovery would read records the install: one with no `..`
-/// step, resolving to its install root or naming the directory name the name
-/// fallback matched. A line spelling a `..` step names no component to either
-/// reader, so it stays as it is.
+/// step, resolving to its install root. A line spelling a `..` step names no
+/// component to discovery, so another entry keeps it; the store-id cache does
+/// read it, and the line stays as it is.
 pub(super) fn drop_stale_lines(xml: &str, fields: &UpdateFields<'_>) -> Result<Option<String>> {
     let resolve = |file: &str| utils::normalize_installed_path(file, fields.install_dirs);
-    let wanted = resolve(&fields.installed_path.to_string_lossy());
+    let wanted = utils::normalize_path(&fields.install_dirs.resolve(fields.installed_path));
     let entries = installed_files_by_entry(xml)?;
-    let named = if fields.name_fallback {
-        name_fallback_install(&entries, fields)
-    } else {
-        None
-    };
     let mut duplicates = Vec::new();
-    for (entry, files) in entries.iter().enumerate() {
-        for (index, file) in files.iter().enumerate() {
+    for (entry_index, entry) in entries.iter().enumerate() {
+        for (index, file) in entry.iter().enumerate() {
             if has_parent_step(file) {
                 continue;
             }
-            let records = resolve(file) == wanted
-                || named.as_ref().is_some_and(|install| {
-                    named_install(file, fields.directory_name).as_ref() == Some(install)
-                });
-            if records {
-                duplicates.push((entry, index + 1));
+            if resolve(file) == wanted {
+                duplicates.push((entry_index, index + 1));
             }
         }
     }
@@ -577,22 +505,9 @@ fn has_parent_step(file: &str) -> bool {
         .any(|component| matches!(component, std::path::Component::ParentDir))
 }
 
-/// The install a name-fallback line names: the deepest folder on its path
-/// called `directory_name`, normalized, or `None` when no segment is.
-fn named_install(file: &str, directory_name: &str) -> Option<PathBuf> {
-    Path::new(file)
-        .ancestors()
-        .find(|ancestor| {
-            ancestor
-                .file_name()
-                .is_some_and(|name| name == directory_name)
-        })
-        .map(utils::normalize_path)
-}
-
-/// Every `<stuff>` entry's `installedfile` values, in document order. An
-/// entry's file ordinal is its index here plus one, empty elements included,
-/// which is how the rewrite counts them.
+/// Every `<stuff>` entry in document order, as its `installedfile` values. An
+/// entry's file ordinal is its index in its vector plus one, empty elements
+/// included, which is how the rewrite counts them.
 fn installed_files_by_entry(xml: &str) -> Result<Vec<Vec<String>>> {
     let mut reader = Reader::from_str(xml);
 
@@ -616,8 +531,8 @@ fn installed_files_by_entry(xml: &str) -> Result<Vec<Vec<String>>> {
                 }
             }
             Ok(Event::Empty(e)) if in_entry && e.name().as_ref() == "installedfile" => {
-                if let Some(files) = entries.last_mut() {
-                    files.push(String::new());
+                if let Some(entry) = entries.last_mut() {
+                    entry.push(String::new());
                 }
             }
             Ok(Event::Text(e)) if in_entry && current_element == "installedfile" => {
@@ -634,9 +549,9 @@ fn installed_files_by_entry(xml: &str) -> Result<Vec<Vec<String>>> {
                 let name = e.name();
                 if in_entry
                     && name.as_ref() == "installedfile"
-                    && let Some(files) = entries.last_mut()
+                    && let Some(entry) = entries.last_mut()
                 {
-                    files.push(element_text(&text).to_string());
+                    entry.push(element_text(&text).to_string());
                 }
                 if in_entry && name.as_ref() == "stuff" {
                     in_entry = false;
@@ -880,6 +795,8 @@ fn get_field_replacement<'a>(element_name: &str, fields: &'a UpdateFields) -> Op
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     /// No install folder known: every `installedfile` names itself.
@@ -904,16 +821,14 @@ mod tests {
         }
     }
 
-    fn update_fields<'a>(directory_name: &'a str, installed_path: &'a Path) -> UpdateFields<'a> {
+    fn update_fields(installed_path: &Path) -> UpdateFields<'_> {
         UpdateFields {
-            directory_name,
             component_type: ComponentType::ColorScheme,
             content_id: 777,
             new_version: "2.0",
             download_url: "https://example.test/dl?new=1",
             installed_path,
             release_date: "2026-02-02",
-            name_fallback: true,
             install_dirs: &NO_DIRS,
         }
     }
@@ -1024,7 +939,7 @@ mod tests {
 
         let out = update_entry(
             xml,
-            &update_fields("Target.colors", Path::new("/home/u/target/Target.colors")),
+            &update_fields(Path::new("/home/u/target/Target.colors")),
         )
         .unwrap()
         .unwrap();
@@ -1064,14 +979,12 @@ mod tests {
 "#;
 
         let fields = UpdateFields {
-            directory_name: "Fake.colors",
             component_type: ComponentType::ColorScheme,
             content_id: 777,
             new_version: "2.0",
             download_url: "https://example.test/dl?new=1",
             installed_path: Path::new("/usr/share/color-schemes/Fake.colors"),
             release_date: "2026-02-02",
-            name_fallback: true,
             install_dirs: &NO_DIRS,
         };
         let out = update_entry(xml, &fields).unwrap().unwrap();
@@ -1087,46 +1000,78 @@ mod tests {
         );
     }
 
-    /// A user registry entry recorded under a spelling normalization cannot
-    /// fold — a moved or symlinked data directory — still names the same
-    /// directory: the fallback rewrites it instead of appending a duplicate.
+    /// A folder named `*` is one component with its own path, never a `/*`
+    /// suffix: an entry naming its metadata file resolves to it, and the
+    /// update rewrites that entry instead of appending a second.
     #[test]
-    fn update_falls_back_to_the_one_entry_naming_the_directory() {
+    fn a_folder_named_like_the_wildcard_is_its_own_install_path() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <hotnewstuffregistry>
-  <stuff category="112">
-    <name>Fake</name>
+  <stuff category="299">
+    <name>F</name>
     <version>1.0</version>
-    <installedfile>/home/u/.local/share/color-schemes/Fake.colors</installedfile>
-    <id>111</id>
+    <installedfile>/d/wallpapers/*/metadata.json</installedfile>
+    <id>42</id>
   </stuff>
 </hotnewstuffregistry>
 "#;
+        let install_dirs = wallpaper_dirs();
+        let mut fields = update_fields(Path::new("/d/wallpapers/*"));
+        fields.component_type = ComponentType::Wallpaper;
+        fields.install_dirs = &install_dirs;
 
-        let out = update_entry(
-            xml,
-            &update_fields(
-                "Fake.colors",
-                Path::new("/data/u/share/color-schemes/Fake.colors"),
-            ),
-        )
-        .unwrap()
-        .unwrap();
+        let out = update_entry(xml, &fields).unwrap().unwrap();
 
         let parsed = parse_raw_entries(&out).unwrap();
         assert_eq!(parsed.len(), 1, "the update appended a duplicate:\n{out}");
         assert_eq!(parsed[0].id_text, "777");
-        assert_eq!(parsed[0].version, "2.0");
-        assert_eq!(
-            parsed[0].installed_files,
-            vec!["/data/u/share/color-schemes/Fake.colors/metadata.json"]
-        );
+        assert_eq!(parsed[0].installed_files, vec!["/d/wallpapers/*/*"]);
     }
 
-    /// A `--system` write never selects an entry by directory name: a name-only
-    /// match appends a record instead of rewriting an entry it cannot identify.
+    /// A sibling whose folder name starts with this install's is another
+    /// component: the write compares whole install paths, so neither
+    /// direction takes the other's entry or line.
     #[test]
-    fn a_system_write_never_matches_an_entry_by_name() {
+    fn an_update_never_takes_a_siblings_entry() {
+        for (entry, updated) in [
+            ("/d/wallpapers/Forest/*", "/d/wallpapers/F"),
+            ("/d/wallpapers/F/*", "/d/wallpapers/Forest"),
+        ] {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="299">
+    <name>Other</name>
+    <version>1.0</version>
+    <installedfile>{entry}</installedfile>
+    <id>111</id>
+  </stuff>
+</hotnewstuffregistry>
+"#
+            );
+            let dirs = wallpaper_dirs();
+            let mut fields = update_fields(Path::new(updated));
+            fields.component_type = ComponentType::Wallpaper;
+            fields.install_dirs = &dirs;
+
+            assert_eq!(
+                update_entry(&xml, &fields).unwrap(),
+                None,
+                "updating {updated} took the entry of {entry}"
+            );
+            assert_eq!(
+                drop_stale_lines(&xml, &fields).unwrap(),
+                None,
+                "updating {updated} dropped the line of {entry}"
+            );
+        }
+    }
+
+    /// A user registry entry recorded under a spelling normalization cannot
+    /// fold — the old path of a moved data directory — names no entry of this
+    /// install: the update leaves it as it is and appends its own record.
+    #[test]
+    fn an_update_appends_beside_an_entry_of_an_old_spelling() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <hotnewstuffregistry>
   <stuff category="112">
@@ -1137,25 +1082,142 @@ mod tests {
   </stuff>
 </hotnewstuffregistry>
 "#;
-
-        let mut fields = update_fields(
-            "Fake.colors",
-            Path::new("/data/u/share/color-schemes/Fake.colors"),
-        );
-        fields.name_fallback = false;
+        let installed = Path::new("/data/u/share/color-schemes/Fake.colors");
+        let fields = update_fields(installed);
 
         assert_eq!(
             update_entry(xml, &fields).unwrap(),
             None,
-            "a system write picked an entry by directory name"
+            "the old spelling's entry was rewritten"
         );
+        assert_eq!(
+            drop_stale_lines(xml, &fields).unwrap(),
+            None,
+            "the old spelling's line was dropped"
+        );
+
+        let appended = add_entry(xml, &new_entry(installed)).unwrap();
+        let parsed = parse_raw_entries(&appended).unwrap();
+        assert_eq!(parsed.len(), 2, "the old record was not kept:\n{appended}");
+        assert_eq!(parsed[0].id_text, "111");
+        assert_eq!(parsed[0].version, "1.0");
+        assert_eq!(
+            parsed[0].installed_files,
+            vec!["/home/u/.local/share/color-schemes/Fake.colors"]
+        );
+        assert_eq!(parsed[1].id_text, "7");
+    }
+
+    /// A component folder named like a folder above the data directory (the
+    /// user's home) names every line of the registry as a path segment, and
+    /// none of them is its record: the update leaves them as they are and
+    /// appends its own.
+    #[test]
+    fn a_component_named_like_the_home_directory_takes_no_entry() {
+        let data = PathBuf::from("/home/nova/.local/share");
+        let home = PathBuf::from("/home/nova");
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="132">
+    <name>Beta</name>
+    <version>1.0</version>
+    <installedfile>/home/nova/.local/share/icons/Beta/*</installedfile>
+    <id>1</id>
+  </stuff>
+  <stuff category="114">
+    <name>Gamma</name>
+    <version>1.0</version>
+    <installedfile>/home/nova/.local/share/aurorae/themes/Gamma/*</installedfile>
+    <id>2</id>
+  </stuff>
+</hotnewstuffregistry>
+"#;
+        let dirs = utils::InstallDirs::user_between(
+            ComponentType::AuroraeDecoration,
+            &[data.clone(), home.clone()],
+            &home,
+            &home.join(".config"),
+            &data,
+        );
+        let installed = data.join("aurorae/themes/nova");
+        let mut fields = update_fields(&installed);
+        fields.component_type = ComponentType::AuroraeDecoration;
+        fields.install_dirs = &dirs;
+
+        assert_eq!(
+            update_entry(xml, &fields).unwrap(),
+            None,
+            "the update took an entry naming the home directory"
+        );
+        assert_eq!(
+            drop_stale_lines(xml, &fields).unwrap(),
+            None,
+            "the update dropped a line naming the home directory"
+        );
+    }
+
+    /// A link to the install's data directory: a record written at the linked
+    /// spelling, or at the home directory's `.icons` while the update runs in
+    /// the data directory, names another path than this install's, so the
+    /// update leaves it alone and appends its own.
+    #[test]
+    fn a_linked_spelling_of_an_install_folder_takes_no_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("share");
+        let home = dir.path().join("home");
+        fs::create_dir_all(data.join("icons/Same")).unwrap();
+        fs::create_dir_all(home.join(".icons/Same")).unwrap();
+        let old = dir.path().join("old-share");
+        std::os::unix::fs::symlink(&data, &old).unwrap();
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="132">
+    <name>Same</name>
+    <version>1.0</version>
+    <installedfile>{}/icons/Same/*</installedfile>
+    <id>7001</id>
+  </stuff>
+</hotnewstuffregistry>
+"#,
+            old.display()
+        );
+        for (component_type, installed) in [
+            (ComponentType::CursorTheme, home.join(".icons/Same")),
+            (ComponentType::IconTheme, home.join(".icons/Same")),
+            (ComponentType::IconTheme, data.join("icons/Same")),
+        ] {
+            let dirs = utils::InstallDirs::user_between(
+                component_type,
+                &[data.clone(), home.clone()],
+                &home,
+                &dir.path().join("config"),
+                &data,
+            );
+            let mut fields = update_fields(&installed);
+            fields.component_type = component_type;
+            fields.install_dirs = &dirs;
+
+            assert_eq!(
+                update_entry(&xml, &fields).unwrap(),
+                None,
+                "{component_type} at {} took the linked spelling's entry",
+                installed.display()
+            );
+            assert_eq!(
+                drop_stale_lines(&xml, &fields).unwrap(),
+                None,
+                "{component_type} at {} dropped the linked spelling's entry",
+                installed.display()
+            );
+        }
     }
 
     /// A registry entry whose `installedfile` reaches the install through a
     /// `..` step is one discovery refuses, so no write picks the entry: the
     /// update appends its own record and leaves that line as it is.
     #[test]
-    fn a_system_write_appends_beside_an_installedfile_with_a_parent_step() {
+    fn an_update_appends_beside_an_installedfile_with_a_parent_step() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <hotnewstuffregistry>
   <stuff category="112">
@@ -1168,46 +1230,107 @@ mod tests {
 "#;
 
         let dirs = wallpaper_dirs();
-        let mut fields = update_fields("F", Path::new("/d/wallpapers/F"));
+        let mut fields = update_fields(Path::new("/d/wallpapers/F"));
         fields.install_dirs = &dirs;
-        fields.name_fallback = false;
 
         assert_eq!(
             update_entry(xml, &fields).unwrap(),
             None,
-            "a system write rewrote an entry spelling its install with `..`"
+            "a write rewrote an entry spelling its install with `..`"
+        );
+        assert_eq!(
+            drop_stale_lines(xml, &fields).unwrap(),
+            None,
+            "a write dropped a line spelling its install with `..`"
         );
     }
 
-    /// The same line answers no user write either: the name fallback reads no
-    /// `..` step discovery refuses, so the update appends its own record
-    /// instead of rewriting the entry.
+    /// A line spelling an install with a `..` step records no component to
+    /// discovery, so another entry keeps it even though it folds to this
+    /// install's own path; the store-id cache does read it.
     #[test]
-    fn a_user_write_appends_beside_an_installedfile_with_a_parent_step() {
+    fn an_update_keeps_a_later_line_spelled_with_a_parent_step() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <hotnewstuffregistry>
-  <stuff category="112">
-    <name>Fake</name>
+  <stuff category="299">
+    <name>B</name>
     <version>1.0</version>
-    <installedfile>/d/wallpapers/F/../F/metadata.json</installedfile>
-    <id>111</id>
+    <installedfile>/d/wallpapers/B/metadata.json</installedfile>
+    <id>42</id>
+  </stuff>
+  <stuff category="299">
+    <name>C</name>
+    <version>1.0</version>
+    <installedfile>/d/wallpapers/C/*</installedfile>
+    <installedfile>/d/wallpapers/X/../B/*</installedfile>
+    <id>43</id>
   </stuff>
 </hotnewstuffregistry>
 "#;
+        let install_dirs = wallpaper_dirs();
+        let mut fields = update_fields(Path::new("/d/wallpapers/B"));
+        fields.component_type = ComponentType::Wallpaper;
+        fields.install_dirs = &install_dirs;
 
-        let dirs = wallpaper_dirs();
-        let mut fields = update_fields("F", Path::new("/d/wallpapers/F"));
-        fields.install_dirs = &dirs;
-
+        let out = update_entry(xml, &fields).unwrap().unwrap();
+        let parsed = parse_raw_entries(&out).unwrap();
+        assert_eq!(parsed.len(), 2, "{out}");
+        assert_eq!(parsed[0].id_text, "777");
+        assert_eq!(parsed[0].version, "2.0");
         assert_eq!(
-            update_entry(xml, &fields).unwrap(),
-            None,
-            "a user write rewrote an entry spelling its install with `..`"
+            parsed[1].id_text, "43",
+            "the other entry was dropped: {out}"
+        );
+        assert_eq!(
+            parsed[1].installed_files,
+            vec!["/d/wallpapers/C/*", "/d/wallpapers/X/../B/*"],
+            "the update dropped a line spelled with `..`"
         );
     }
 
-    /// Two entries of this registry name one directory: no unique fallback, so
-    /// the update appends instead of guessing which record is the stale one.
+    /// An entry whose every line spells the install with a `..` step is no
+    /// record of it to discovery, so the update keeps it whole.
+    #[test]
+    fn an_update_keeps_an_entry_whose_lines_all_use_a_parent_step() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="299">
+    <name>B</name>
+    <version>1.0</version>
+    <installedfile>/d/wallpapers/B/metadata.json</installedfile>
+    <id>42</id>
+  </stuff>
+  <stuff category="299">
+    <name>Stale</name>
+    <version>0.9</version>
+    <installedfile>/d/wallpapers/X/../B/*</installedfile>
+    <installedfile>/d/wallpapers/Y/../B/metadata.json</installedfile>
+    <id>43</id>
+  </stuff>
+</hotnewstuffregistry>
+"#;
+        let install_dirs = wallpaper_dirs();
+        let mut fields = update_fields(Path::new("/d/wallpapers/B"));
+        fields.component_type = ComponentType::Wallpaper;
+        fields.install_dirs = &install_dirs;
+
+        let out = update_entry(xml, &fields).unwrap().unwrap();
+        let parsed = parse_raw_entries(&out).unwrap();
+        assert_eq!(parsed.len(), 2, "the update dropped the entry whole: {out}");
+        assert_eq!(parsed[1].id_text, "43");
+        assert_eq!(
+            parsed[1].installed_files,
+            vec![
+                "/d/wallpapers/X/../B/*",
+                "/d/wallpapers/Y/../B/metadata.json"
+            ],
+            "the update dropped a line spelled with `..`"
+        );
+    }
+
+    /// Two entries of this registry name one old directory, and neither
+    /// resolves to this install: the update appends instead of guessing which
+    /// record is the stale one.
     #[test]
     fn update_appends_when_two_entries_name_the_directory() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1227,15 +1350,12 @@ mod tests {
 </hotnewstuffregistry>
 "#;
 
-        let fields = update_fields(
-            "Fake.colors",
-            Path::new("/data/u/share/color-schemes/Fake.colors"),
-        );
+        let fields = update_fields(Path::new("/data/u/share/color-schemes/Fake.colors"));
 
         assert_eq!(
             update_entry(xml, &fields).unwrap(),
             None,
-            "an ambiguous directory-name match picked an entry"
+            "the update took an entry by its directory name"
         );
         let appended = add_entry(
             xml,
@@ -1250,11 +1370,10 @@ mod tests {
     }
 
     /// Two entries of this registry name one install in spellings that do not
-    /// normalize to it (a moved data directory): they are one record of the
-    /// install, so the update rewrites the first and drops the second instead
-    /// of appending a third.
+    /// normalize to it (a moved data directory): neither is this install's
+    /// record, so the update leaves both as they are and appends its own.
     #[test]
-    fn update_rewrites_one_of_two_entries_naming_one_moved_install() {
+    fn an_update_appends_beside_two_entries_naming_one_moved_install() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <hotnewstuffregistry>
   <stuff category="299">
@@ -1272,20 +1391,41 @@ mod tests {
 </hotnewstuffregistry>
 "#;
         let install_dirs = wallpaper_dirs();
-        let mut fields = update_fields("FakeForest", Path::new("/d/wallpapers/FakeForest"));
+        let installed = Path::new("/d/wallpapers/FakeForest");
+        let mut fields = update_fields(installed);
         fields.component_type = ComponentType::Wallpaper;
         fields.install_dirs = &install_dirs;
 
-        let out = update_entry(xml, &fields).unwrap().unwrap();
-
-        let parsed = parse_raw_entries(&out).unwrap();
-        assert_eq!(parsed.len(), 1, "the update kept a second record:\n{out}");
-        assert_eq!(parsed[0].id_text, "777");
-        assert_eq!(parsed[0].version, "2.0");
         assert_eq!(
-            parsed[0].installed_files,
-            vec!["/d/wallpapers/FakeForest/*"]
+            update_entry(xml, &fields).unwrap(),
+            None,
+            "the update took a moved spelling's entry"
         );
+        assert_eq!(
+            drop_stale_lines(xml, &fields).unwrap(),
+            None,
+            "the update dropped a moved spelling's line"
+        );
+
+        let entry = NewEntry {
+            name: "Fake",
+            component_type: ComponentType::Wallpaper,
+            content_id: 7,
+            version: "2.0",
+            download_url: "https://example.test/dl",
+            installed_path: installed,
+            release_date: "2026-01-01",
+        };
+        let appended = add_entry(xml, &entry).unwrap();
+        let parsed = parse_raw_entries(&appended).unwrap();
+        assert_eq!(
+            parsed.len(),
+            3,
+            "the old records were not kept:\n{appended}"
+        );
+        assert_eq!(parsed[0].id_text, "111");
+        assert_eq!(parsed[1].id_text, "222");
+        assert_eq!(parsed[2].id_text, "7");
     }
 
     /// The user install folders of `component_type` for a home `/h`, a config
@@ -1322,7 +1462,7 @@ mod tests {
 </hotnewstuffregistry>
 "#
                 );
-                let mut fields = update_fields("F", Path::new(updated));
+                let mut fields = update_fields(Path::new(updated));
                 fields.component_type = component_type;
                 fields.install_dirs = &dirs;
 
@@ -1340,11 +1480,181 @@ mod tests {
         }
     }
 
-    /// An entry whose first line names a file inside the install belongs to the
-    /// install, which is a live component: the update rewrites that entry
-    /// instead of appending a second record.
+    /// Two types whose registries are one file through a link, each with a
+    /// component folder of the same name: updating the one with no entry never
+    /// rewrites the other's record, whether that record sits in a data
+    /// directory or in the home directory's `.icons`, and whether or not the
+    /// entry records a category.
     #[test]
-    fn update_rewrites_the_entry_naming_a_file_inside_the_install() {
+    fn an_update_never_rewrites_another_types_component_of_the_same_name() {
+        let dirs = user_dirs(ComponentType::AuroraeDecoration);
+        for (category, entry) in [
+            (r#" category="132""#, "/d/icons/SharedName/*"),
+            (r#" category="132""#, "/h/.icons/SharedName/*"),
+            ("", "/d/icons/SharedName/*"),
+        ] {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff{category}>
+    <name>SharedName</name>
+    <version>1.0</version>
+    <installedfile>{entry}</installedfile>
+    <id>7001</id>
+  </stuff>
+</hotnewstuffregistry>
+"#
+            );
+            let mut fields = update_fields(Path::new("/d/aurorae/themes/SharedName"));
+            fields.component_type = ComponentType::AuroraeDecoration;
+            fields.install_dirs = &dirs;
+
+            assert_eq!(
+                update_entry(&xml, &fields).unwrap(),
+                None,
+                "the update rewrote the record of {entry} ({category})"
+            );
+            assert_eq!(
+                drop_stale_lines(&xml, &fields).unwrap(),
+                None,
+                "the update dropped the record of {entry} ({category})"
+            );
+        }
+    }
+
+    /// A record of another type's live component is left alone even when the
+    /// entry spells it under a data directory this run reaches only through a
+    /// link: the linked folder still names the other type's component.
+    #[test]
+    fn an_update_never_rewrites_another_types_component_under_a_linked_data_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("share");
+        fs::create_dir_all(data.join("icons/SharedName")).unwrap();
+        fs::create_dir_all(data.join("wallpapers")).unwrap();
+        let old = dir.path().join("old-share");
+        std::os::unix::fs::symlink(&data, &old).unwrap();
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="132">
+    <name>SharedName</name>
+    <version>1.0</version>
+    <installedfile>{}/icons/SharedName/*</installedfile>
+    <id>7001</id>
+  </stuff>
+</hotnewstuffregistry>
+"#,
+            old.display()
+        );
+        let installed = data.join("wallpapers/SharedName");
+        let dirs = utils::InstallDirs::user_between(
+            ComponentType::Wallpaper,
+            std::slice::from_ref(&data),
+            &dir.path().join("home"),
+            &dir.path().join("config"),
+            &data,
+        );
+        let mut fields = update_fields(&installed);
+        fields.component_type = ComponentType::Wallpaper;
+        fields.install_dirs = &dirs;
+
+        assert_eq!(
+            update_entry(&xml, &fields).unwrap(),
+            None,
+            "the update rewrote the icon theme's record"
+        );
+        assert_eq!(
+            drop_stale_lines(&xml, &fields).unwrap(),
+            None,
+            "the update dropped the icon theme's record"
+        );
+    }
+
+    /// An entry naming an install under a system folder this update does not
+    /// run in is left alone, whatever store category it records: its path is
+    /// not this install's, and nothing reads the category.
+    #[test]
+    fn an_entry_naming_another_system_folder_is_left_alone() {
+        let dirs = user_dirs(ComponentType::IconTheme);
+        for category in [r#" category="132""#, r#" category="107""#, ""] {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff{category}>
+    <name>Fake</name>
+    <version>1.0</version>
+    <installedfile>/usr/share/icons/Fake/*</installedfile>
+    <id>111</id>
+  </stuff>
+</hotnewstuffregistry>
+"#
+            );
+            let mut fields = update_fields(Path::new("/d/icons/Fake"));
+            fields.component_type = ComponentType::IconTheme;
+            fields.install_dirs = &dirs;
+
+            assert_eq!(
+                update_entry(&xml, &fields).unwrap(),
+                None,
+                "the update rewrote a record under another folder ({category})"
+            );
+            assert_eq!(
+                drop_stale_lines(&xml, &fields).unwrap(),
+                None,
+                "the update dropped a record under another folder ({category})"
+            );
+        }
+    }
+
+    /// A stale entry inside a data directory names a place that is no
+    /// component, never this install: the update leaves it as it is and
+    /// appends its own record.
+    #[test]
+    fn an_entry_naming_no_component_inside_a_data_directory_appends() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="112">
+    <name>Fake</name>
+    <version>1.0</version>
+    <installedfile>/d/elsewhere/Fake.colors</installedfile>
+    <id>111</id>
+  </stuff>
+</hotnewstuffregistry>
+"#;
+        let dirs = user_dirs(ComponentType::ColorScheme);
+        let installed = Path::new("/d/color-schemes/Fake.colors");
+        let mut fields = update_fields(installed);
+        fields.install_dirs = &dirs;
+
+        assert_eq!(
+            update_entry(xml, &fields).unwrap(),
+            None,
+            "the stale entry was rewritten"
+        );
+        assert_eq!(
+            drop_stale_lines(xml, &fields).unwrap(),
+            None,
+            "the stale entry was dropped"
+        );
+
+        let appended = add_entry(xml, &new_entry(installed)).unwrap();
+        let parsed = parse_raw_entries(&appended).unwrap();
+        assert_eq!(
+            parsed.len(),
+            2,
+            "the stale record was not kept:\n{appended}"
+        );
+        assert_eq!(parsed[0].id_text, "111");
+        assert_eq!(parsed[0].installed_files, vec!["/d/elsewhere/Fake.colors"]);
+        assert_eq!(parsed[1].id_text, "7");
+    }
+
+    /// An entry naming a file inside the install does not resolve to the
+    /// install: only trailing metadata segments name a package folder, so
+    /// discovery reads no component there. The update leaves that line alone
+    /// and appends its own record.
+    #[test]
+    fn an_entry_naming_a_file_inside_the_install_keeps_its_line() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <hotnewstuffregistry>
   <stuff category="299">
@@ -1356,16 +1666,36 @@ mod tests {
 </hotnewstuffregistry>
 "#;
         let install_dirs = wallpaper_dirs();
-        let mut fields = update_fields("F", Path::new("/d/wallpapers/F"));
+        let installed = Path::new("/d/wallpapers/F");
+        let mut fields = update_fields(installed);
         fields.component_type = ComponentType::Wallpaper;
         fields.install_dirs = &install_dirs;
 
-        let out = update_entry(xml, &fields).unwrap().unwrap();
+        assert_eq!(
+            update_entry(xml, &fields).unwrap(),
+            None,
+            "the update took an entry naming a file inside the install"
+        );
+        assert_eq!(
+            drop_stale_lines(xml, &fields).unwrap(),
+            None,
+            "the update dropped a line naming a file inside the install"
+        );
 
-        let parsed = parse_raw_entries(&out).unwrap();
-        assert_eq!(parsed.len(), 1, "{out}");
-        assert_eq!(parsed[0].id_text, "777");
-        assert_eq!(parsed[0].installed_files, vec!["/d/wallpapers/F/*"]);
+        let entry = NewEntry {
+            name: "F",
+            component_type: ComponentType::Wallpaper,
+            content_id: 7,
+            version: "2.0",
+            download_url: "https://example.test/dl",
+            installed_path: installed,
+            release_date: "2026-01-01",
+        };
+        let appended = add_entry(xml, &entry).unwrap();
+        let parsed = parse_raw_entries(&appended).unwrap();
+        assert_eq!(parsed.len(), 2, "the old line was not kept:\n{appended}");
+        assert_eq!(parsed[0].installed_files, vec!["/d/wallpapers/F/extra.png"]);
+        assert_eq!(parsed[1].id_text, "7");
     }
 
     /// The line that opens another entry says whose store id the entry holds:
@@ -1394,24 +1724,21 @@ mod tests {
 "#
             );
             let install_dirs = wallpaper_dirs();
-            for name_fallback in [true, false] {
-                let mut fields = update_fields("B", Path::new("/d/wallpapers/B"));
-                fields.component_type = ComponentType::Wallpaper;
-                fields.install_dirs = &install_dirs;
-                fields.name_fallback = name_fallback;
+            let mut fields = update_fields(Path::new("/d/wallpapers/B"));
+            fields.component_type = ComponentType::Wallpaper;
+            fields.install_dirs = &install_dirs;
 
-                let out = update_entry(&xml, &fields).unwrap().unwrap();
+            let out = update_entry(&xml, &fields).unwrap().unwrap();
 
-                let parsed = parse_raw_entries(&out).unwrap();
-                assert_eq!(parsed.len(), 2, "{out}");
-                assert_eq!(parsed[0].id_text, "777");
-                assert_eq!(parsed[1].id_text, "111");
-                assert_eq!(
-                    parsed[1].installed_files,
-                    vec![opening, "/d/wallpapers/C/*"],
-                    "name fallback {name_fallback}"
-                );
-            }
+            let parsed = parse_raw_entries(&out).unwrap();
+            assert_eq!(parsed.len(), 2, "{out}");
+            assert_eq!(parsed[0].id_text, "777");
+            assert_eq!(parsed[1].id_text, "111");
+            assert_eq!(
+                parsed[1].installed_files,
+                vec![opening, "/d/wallpapers/C/*"],
+                "the opening line was dropped"
+            );
         }
     }
 
@@ -1424,7 +1751,7 @@ mod tests {
 
         let out = update_entry(
             xml,
-            &update_fields("Target.colors", Path::new("/home/u/target/Target.colors")),
+            &update_fields(Path::new("/home/u/target/Target.colors")),
         )
         .unwrap()
         .unwrap();
@@ -1484,7 +1811,7 @@ mod tests {
 </hotnewstuffregistry>
 "#;
         let install_dirs = wallpaper_dirs();
-        let mut fields = update_fields("F", Path::new("/d/wallpapers/F"));
+        let mut fields = update_fields(Path::new("/d/wallpapers/F"));
         fields.component_type = ComponentType::Wallpaper;
         fields.install_dirs = &install_dirs;
 
@@ -1539,18 +1866,15 @@ mod tests {
 </hotnewstuffregistry>
 "#;
         let dirs = utils::InstallDirs::system(ComponentType::PlasmaWidget, &[PathBuf::from("/d")]);
-        for name_fallback in [true, false] {
-            let mut fields = update_fields("B", Path::new("/d/plasma/plasmoids/B"));
-            fields.component_type = ComponentType::PlasmaWidget;
-            fields.install_dirs = &dirs;
-            fields.name_fallback = name_fallback;
+        let mut fields = update_fields(Path::new("/d/plasma/plasmoids/B"));
+        fields.component_type = ComponentType::PlasmaWidget;
+        fields.install_dirs = &dirs;
 
-            assert_eq!(
-                update_entry(xml, &fields).unwrap(),
-                None,
-                "a writer rewrote an entry naming another install first (name fallback {name_fallback})"
-            );
-        }
+        assert_eq!(
+            update_entry(xml, &fields).unwrap(),
+            None,
+            "a writer rewrote an entry naming another install first"
+        );
     }
 
     #[test]
@@ -1562,7 +1886,7 @@ mod tests {
 
         let out = update_entry(
             &xml,
-            &update_fields("Target.colors", Path::new("/home/u/target/Target.colors")),
+            &update_fields(Path::new("/home/u/target/Target.colors")),
         )
         .unwrap()
         .unwrap();
@@ -1624,7 +1948,7 @@ mod tests {
 
         let out = update_entry(
             xml,
-            &update_fields("Target.colors", Path::new("/home/u/target/replacement")),
+            &update_fields(Path::new("/home/u/target/Target.colors")),
         )
         .unwrap()
         .unwrap();
@@ -1649,7 +1973,7 @@ mod tests {
 
         let out = update_entry(
             xml,
-            &update_fields("Target.colors", Path::new("/home/u/target/replacement")),
+            &update_fields(Path::new("/home/u/target/Target.colors")),
         )
         .unwrap()
         .unwrap();
@@ -1728,7 +2052,7 @@ mod tests {
 
         let out = update_entry(
             xml,
-            &update_fields("Target.colors", Path::new("/home/u/target/replacement")),
+            &update_fields(Path::new("/home/u/target/Target.colors")),
         )
         .unwrap()
         .unwrap();
