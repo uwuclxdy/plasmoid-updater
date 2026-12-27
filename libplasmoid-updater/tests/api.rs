@@ -731,17 +731,20 @@ fn a_wallpaper_registered_from_a_size_category_updates() {
 }
 
 #[test]
-fn a_wallpaper_is_not_updated_from_a_store_entry_of_another_type() {
+fn a_wallpaper_whose_registry_id_names_a_type_289_entry_updates() {
     if let Some(child) = common::child() {
         let result = check(&config(&child.store_url), &()).unwrap();
-        assert!(result.available_updates.is_empty(), "{result:?}");
-        assert!(
-            result
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.reason.contains("different component type")),
-            "no type-mismatch diagnostic: {result:?}"
+        assert_eq!(result.available_updates.len(), 1, "{result:?}");
+        let available = &result.available_updates[0];
+        assert_eq!(
+            available.installed.component_type,
+            ComponentType::Wallpaper,
+            "{result:?}"
         );
+        assert_eq!(available.content_id, WALLPAPER_ID);
+        let result = update(&config(&child.store_url), &Quiet).unwrap();
+        assert_eq!(result.succeeded.len(), 1, "{result:?}");
+        assert!(result.failed.is_empty(), "{result:?}");
         child.done();
         return;
     }
@@ -751,16 +754,179 @@ fn a_wallpaper_is_not_updated_from_a_store_entry_of_another_type() {
         extras: vec![ExtraEntry {
             id: WALLPAPER_ID,
             name: WALLPAPER_NAME,
-            type_id: CURSOR_CATEGORY,
+            type_id: 289,
             version: NEW_VERSION,
             files: &[("Nature.jpg", "new-wallpaper")],
         }],
         ..Listing::default()
     });
     sandbox.run_child(
-        "a_wallpaper_is_not_updated_from_a_store_entry_of_another_type",
+        "a_wallpaper_whose_registry_id_names_a_type_289_entry_updates",
         store.url(),
     );
+    assert_eq!(
+        std::fs::read_to_string(wallpaper_path(&sandbox)).unwrap(),
+        "new-wallpaper",
+        "the wallpaper was not installed"
+    );
+    let registry =
+        std::fs::read_to_string(sandbox.data_home().join("knewstuff3/wallpaper.knsregistry"))
+            .unwrap();
+    assert!(
+        registry.contains(&format!("<stuff category=\"{WALLPAPER_SIZE_CATEGORY}\">")),
+        "the wallpaper registry entry lost its category: {registry}"
+    );
+    assert!(
+        registry.contains(&format!("<id>{WALLPAPER_ID}</id>")),
+        "the wallpaper registry entry lost its id: {registry}"
+    );
+    assert!(
+        registry.contains(&version_line(NEW_VERSION)),
+        "the wallpaper registry entry was not bumped: {registry}"
+    );
+}
+
+// -- A store id read from an entry discovery refuses never answers for a wallpaper --
+
+const WP_ONE_DIR: &str = "WpOne";
+const WP_ONE_ID: u64 = 998_299;
+const WP_FOREIGN_ID: u64 = 998_200;
+/// A store type id no wallpaper category accepts (the six `wallpaper.knsrc`
+/// categories are 296-299, 307 and 360).
+const WP_FOREIGN_TYPE: u16 = 289;
+const WP_ONE_CATEGORY: u16 = 299;
+const WP_ONE_OLD_IMAGE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
+const WP_ONE_NEW_IMAGE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="1"/>"#;
+const WP_FOREIGN_IMAGE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"/>"#;
+
+/// Installs a wallpaper package directory at [`OLD_VERSION`] under
+/// `data/wallpapers/` and returns its path.
+fn install_wallpaper_package(sandbox: &Sandbox) -> std::path::PathBuf {
+    let dir = sandbox.data_home().join("wallpapers").join(WP_ONE_DIR);
+    std::fs::create_dir_all(dir.join("contents/images")).unwrap();
+    std::fs::write(
+        dir.join("metadata.json"),
+        format!(r#"{{"KPlugin":{{"Id":"wpone","Name":"Wp One","Version":"{OLD_VERSION}"}}}}"#),
+    )
+    .unwrap();
+    std::fs::write(dir.join("contents/images/old.svg"), WP_ONE_OLD_IMAGE).unwrap();
+    dir
+}
+
+/// Writes `wallpaper.knsregistry` with an entry discovery refuses (spelled
+/// `foreign` and named `foreign_name`) ahead of the wallpaper's own entry.
+fn register_wallpaper_beside_foreign(
+    sandbox: &Sandbox,
+    dir: &std::path::Path,
+    foreign: &str,
+    foreign_name: &str,
+) {
+    let registry = sandbox.data_home().join("knewstuff3/wallpaper.knsregistry");
+    std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
+    let installed = format!("{}/*", dir.display());
+    std::fs::write(
+        &registry,
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<hotnewstuffregistry>
+  <stuff category="{WP_ONE_CATEGORY}">
+    <name>{foreign_name}</name>
+    <version>1.0</version>
+    <installedfile>{foreign}</installedfile>
+    <id>{WP_FOREIGN_ID}</id>
+    <status>installed</status>
+  </stuff>
+  <stuff category="{WP_ONE_CATEGORY}">
+    <name>Wp One</name>
+    <version>1.0</version>
+    <installedfile>{installed}</installedfile>
+    <id>{WP_ONE_ID}</id>
+    <status>installed</status>
+  </stuff>
+</hotnewstuffregistry>
+"#
+        ),
+    )
+    .unwrap();
+}
+
+/// An entry without a name, or one with a `..` step, is refused by discovery,
+/// so its store id must not answer for the wallpaper another entry names:
+/// without that, the wallpaper exemption installs the other product over it.
+#[test]
+fn a_store_id_that_discovery_refuses_never_answers_for_a_wallpaper() {
+    if let Some(child) = common::child() {
+        let checked = check(&config(&child.store_url), &()).unwrap();
+        assert_eq!(checked.available_updates.len(), 1, "{checked:?}");
+        let available = &checked.available_updates[0];
+        assert_eq!(available.installed.component_type, ComponentType::Wallpaper);
+        assert_eq!(
+            available.content_id, WP_ONE_ID,
+            "a store id discovery refuses answered for the wallpaper: {checked:?}"
+        );
+        let result = update(&config(&child.store_url), &Quiet).unwrap();
+        assert_eq!(result.succeeded.len(), 1, "{result:?}");
+        assert!(result.failed.is_empty(), "{result:?}");
+        child.done();
+        return;
+    }
+    for dotdot in [true, false] {
+        let sandbox = Sandbox::new();
+        let dir = install_wallpaper_package(&sandbox);
+        let foreign = if dotdot {
+            format!(
+                "{}/../wallpapers/{WP_ONE_DIR}/*",
+                dir.parent().unwrap().display()
+            )
+        } else {
+            format!("{}/*", dir.display())
+        };
+        let foreign_name = if dotdot { "Foreign" } else { "" };
+        register_wallpaper_beside_foreign(&sandbox, &dir, &foreign, foreign_name);
+        let store = FakeStore::start(Listing {
+            extras: vec![
+                ExtraEntry {
+                    id: WP_ONE_ID,
+                    name: "Wp One",
+                    type_id: WP_ONE_CATEGORY,
+                    version: NEW_VERSION,
+                    files: &[("new.svg", WP_ONE_NEW_IMAGE)],
+                },
+                ExtraEntry {
+                    id: WP_FOREIGN_ID,
+                    name: "Foreign Theme",
+                    type_id: WP_FOREIGN_TYPE,
+                    version: "9.0",
+                    files: &[("foreign.svg", WP_FOREIGN_IMAGE)],
+                },
+            ],
+            ..Listing::default()
+        });
+        sandbox.run_child(
+            "a_store_id_that_discovery_refuses_never_answers_for_a_wallpaper",
+            store.url(),
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("contents/images/new.svg")).unwrap(),
+            WP_ONE_NEW_IMAGE,
+            "the wallpaper's own image was not installed"
+        );
+        assert!(
+            !dir.join("contents/images/foreign.svg").exists(),
+            "another product was installed over the wallpaper"
+        );
+        let registry =
+            std::fs::read_to_string(sandbox.data_home().join("knewstuff3/wallpaper.knsregistry"))
+                .unwrap();
+        assert!(
+            registry.contains(&version_line(NEW_VERSION)),
+            "the wallpaper's entry was not bumped: {registry}"
+        );
+        assert!(
+            registry.contains(&format!("<id>{WP_ONE_ID}</id>")),
+            "the wallpaper lost its own store id: {registry}"
+        );
+    }
 }
 
 // -- A `..`-spelled XDG_DATA_HOME still resolves a widget by its registry id --

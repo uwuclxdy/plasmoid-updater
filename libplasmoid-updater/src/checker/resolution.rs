@@ -15,7 +15,38 @@ pub(crate) struct DownloadInfo {
     pub(crate) size_kb: Option<u64>,
 }
 
-/// Resolves the KDE Store content ID for an installed component.
+/// Where a resolved store id came from: what answered the component's lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdSource {
+    /// The KNewStuff registry entry for the component's own install.
+    RegistryEntry,
+    /// A store entry matching the component's name and type.
+    ByName,
+    /// The widgets-id table, keyed by the component's directory name.
+    WidgetsIdTable,
+}
+
+impl IdSource {
+    /// The words a `-vv` outcome line names this source by.
+    pub(crate) const fn words(self) -> &'static str {
+        match self {
+            Self::RegistryEntry => "from its registry entry",
+            Self::ByName => "by name",
+            Self::WidgetsIdTable => "from the widgets-id table",
+        }
+    }
+}
+
+/// A store content id and the source that answered it. The wallpaper
+/// exemption and the `-vv` outcome line both read this one answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedId {
+    pub(crate) id: u64,
+    pub(crate) source: IdSource,
+}
+
+/// Resolves the KDE Store content ID for an installed component, with the
+/// source that answered it.
 ///
 /// Uses a three-tier resolution strategy:
 /// 1. KNewStuff registry lookup via pre-built cache (most reliable)
@@ -27,14 +58,26 @@ pub(crate) struct DownloadInfo {
 pub(crate) fn resolve_content_id(
     component: &InstalledComponent,
     store_entries: &[StoreEntry],
-    lookup: &IdLookup,
-) -> Option<u64> {
+    lookup: &IdLookup<'_>,
+) -> Option<ResolvedId> {
     if let Some(id) = lookup.registry_id(component) {
-        return Some(id);
+        return Some(ResolvedId {
+            id,
+            source: IdSource::RegistryEntry,
+        });
     }
 
     resolve_by_name(component, store_entries)
-        .or_else(|| resolve_by_table(component, lookup.widgets_id_table))
+        .map(|id| ResolvedId {
+            id,
+            source: IdSource::ByName,
+        })
+        .or_else(|| {
+            resolve_by_table(component, lookup.widgets_id_table).map(|id| ResolvedId {
+                id,
+                source: IdSource::WidgetsIdTable,
+            })
+        })
 }
 
 fn resolve_by_name(component: &InstalledComponent, store_entries: &[StoreEntry]) -> Option<u64> {
@@ -179,8 +222,11 @@ pub(crate) fn find_store_entry(entries: &[StoreEntry], content_id: u64) -> Optio
 pub(crate) fn resolve_by_name_only(
     component: &InstalledComponent,
     store_entries: &[StoreEntry],
-) -> Option<u64> {
-    resolve_by_name(component, store_entries)
+) -> Option<ResolvedId> {
+    resolve_by_name(component, store_entries).map(|id| ResolvedId {
+        id,
+        source: IdSource::ByName,
+    })
 }
 
 #[cfg(test)]
@@ -262,13 +308,20 @@ mod tests {
         (dir, component)
     }
 
-    fn resolve_with(component: &InstalledComponent, entries: &[StoreEntry]) -> Option<u64> {
+    fn resolve_with(component: &InstalledComponent, entries: &[StoreEntry]) -> Option<ResolvedId> {
         let (wid, reg) = empty_lookup();
         let lookup = IdLookup {
             widgets_id_table: &wid,
             registry_id_cache: &reg,
         };
         resolve_content_id(component, entries, &lookup)
+    }
+
+    fn by_name(id: u64) -> ResolvedId {
+        ResolvedId {
+            id,
+            source: IdSource::ByName,
+        }
     }
 
     #[test]
@@ -279,9 +332,12 @@ mod tests {
 
         assert_eq!(
             resolve_with(&component, &[older.clone(), newest.clone()]),
-            Some(100)
+            Some(by_name(100))
         );
-        assert_eq!(resolve_with(&component, &[newest, older]), Some(100));
+        assert_eq!(
+            resolve_with(&component, &[newest, older]),
+            Some(by_name(100))
+        );
     }
 
     #[test]
@@ -296,11 +352,11 @@ mod tests {
 
         assert_eq!(
             resolve_with(&component, &[other_uploader.clone(), own_uploader.clone()]),
-            Some(100)
+            Some(by_name(100))
         );
         assert_eq!(
             resolve_with(&component, &[own_uploader, other_uploader]),
-            Some(100)
+            Some(by_name(100))
         );
     }
 
@@ -400,7 +456,13 @@ mod tests {
         };
 
         let result = resolve_content_id(&component, &entries, &lookup);
-        assert_eq!(result, Some(100));
+        assert_eq!(
+            result,
+            Some(ResolvedId {
+                id: 100,
+                source: IdSource::RegistryEntry,
+            })
+        );
     }
 
     #[test]
@@ -446,7 +508,13 @@ mod tests {
             widgets_id_table: &wid,
             registry_id_cache: &reg,
         };
-        assert_eq!(resolve_content_id(&component, &[], &lookup), Some(132));
+        assert_eq!(
+            resolve_content_id(&component, &[], &lookup),
+            Some(ResolvedId {
+                id: 132,
+                source: IdSource::RegistryEntry,
+            })
+        );
     }
 
     #[test]

@@ -176,7 +176,10 @@ mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
 
-    use super::{IdLookup, resolution};
+    use super::{
+        IdLookup,
+        resolution::{self, IdSource, ResolvedId},
+    };
     use crate::types::{ComponentType, InstalledComponent};
 
     const CHILD: &str = "PLASMOID_UPDATER_ID_CACHE_TEST_CHILD";
@@ -303,7 +306,10 @@ mod tests {
                     &[],
                     &system_lookup,
                 ),
-                Some(TABLE_ID),
+                Some(ResolvedId {
+                    id: TABLE_ID,
+                    source: IdSource::WidgetsIdTable,
+                }),
                 "the user registry chose a system component's store content: {system_cache:?}"
             );
 
@@ -315,7 +321,10 @@ mod tests {
             let user_widget = root.join("data/plasma/plasmoids").join(USER_WIDGET);
             assert_eq!(
                 resolution::resolve_content_id(&component(user_widget, false), &[], &user_lookup),
-                Some(USER_ID),
+                Some(ResolvedId {
+                    id: USER_ID,
+                    source: IdSource::RegistryEntry,
+                }),
                 "a user component no longer resolves through the user registry: {user_cache:?}"
             );
 

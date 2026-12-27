@@ -17,18 +17,19 @@ pub(crate) fn check_components(
     client: &ApiClient,
     store_entries: &[StoreEntry],
     store_answered: bool,
-    lookup: &IdLookup,
+    lookup: &IdLookup<'_>,
     system: bool,
     result: &mut UpdateCheckResult,
 ) -> crate::Result<()> {
-    let resolutions: Vec<(&InstalledComponent, Option<u64>)> = registry_components
-        .iter()
-        .map(|c| (c, resolution::resolve_content_id(c, store_entries, lookup)))
-        .collect();
+    let resolutions: Vec<(&InstalledComponent, Option<resolution::ResolvedId>)> =
+        registry_components
+            .iter()
+            .map(|c| (c, resolution::resolve_content_id(c, store_entries, lookup)))
+            .collect();
 
-    let resolved: Vec<(&InstalledComponent, u64)> = resolutions
+    let resolved: Vec<(&InstalledComponent, resolution::ResolvedId)> = resolutions
         .iter()
-        .filter_map(|(component, id)| (*id).map(|id| (*component, id)))
+        .filter_map(|(component, resolved)| (*resolved).map(|resolved| (*component, resolved)))
         .collect();
 
     // Reuse any entries already present in store_entries; fetch only the rest.
@@ -36,9 +37,11 @@ pub(crate) fn check_components(
         let mut seen = HashSet::new();
         resolved
             .iter()
-            .filter(|(_, id)| resolution::find_store_entry(store_entries, *id).is_none())
-            .filter(|(_, id)| seen.insert(*id))
-            .map(|(_, id)| *id)
+            .filter(|(_, resolved)| {
+                resolution::find_store_entry(store_entries, resolved.id).is_none()
+            })
+            .filter(|(_, resolved)| seen.insert(resolved.id))
+            .map(|(_, resolved)| resolved.id)
             .collect()
     };
 
@@ -79,12 +82,12 @@ pub(crate) fn check_components(
         return Err(err);
     }
 
-    for (component, content_id) in &resolved {
-        let entry = resolution::find_store_entry(store_entries, *content_id)
-            .or_else(|| fetched.get(content_id));
+    for (component, resolved) in &resolved {
+        let entry = resolution::find_store_entry(store_entries, resolved.id)
+            .or_else(|| fetched.get(&resolved.id));
 
         match entry {
-            Some(entry) => match evaluation::evaluate_store_entry(component, entry, *content_id) {
+            Some(entry) => match evaluation::evaluate_store_entry(component, entry, *resolved) {
                 evaluation::ComponentCheckResult::Update(update) => {
                     result.add_update(*update);
                 }
@@ -114,12 +117,13 @@ pub(crate) fn check_components(
                 }
             },
             None => {
+                evaluation::log_store_entry_unavailable(component, *resolved);
                 let diagnostic = Diagnostic::new(
                     component.name.clone(),
                     component.path.clone(),
                     "failed to fetch store entry".to_string(),
                 )
-                .with_content_id(*content_id);
+                .with_content_id(resolved.id);
                 result.add_check_failure(diagnostic);
             }
         }
@@ -129,6 +133,7 @@ pub(crate) fn check_components(
         if resolved.is_some() {
             continue;
         }
+        evaluation::log_no_store_entry(component);
         // A system component no store entry matches is skipped, not failed: a
         // distro package the store never shipped must not fail `--system check`.
         if system {
