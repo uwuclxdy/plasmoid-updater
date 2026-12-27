@@ -18,10 +18,13 @@ const MAX_BACKUPS_PER_TYPE: usize = 5;
 /// permission so a restore can tell a file backup from a directory one.
 const SYSTEM_BACKUP_DIR_MODE: u32 = 0o755;
 
-/// One backup this run made, so retention can leave it alone.
+/// One backup this run made, so retention can leave it alone and a second
+/// backup of the same component name moves to its own timestamp even where a
+/// stat cannot see the first.
 struct BackupRecord {
     timestamp_dir: PathBuf,
     type_subdir: &'static str,
+    directory_name: String,
     /// A `--system` backup: written and pruned through sudo, under the
     /// root-owned base.
     system: bool,
@@ -35,7 +38,13 @@ pub(crate) struct BackupLedger {
 }
 
 impl BackupLedger {
-    fn record(&self, timestamp_dir: &Path, type_subdir: &'static str, system: bool) {
+    fn record(
+        &self,
+        timestamp_dir: &Path,
+        type_subdir: &'static str,
+        directory_name: &str,
+        system: bool,
+    ) {
         let mut created = self
             .created
             .lock()
@@ -43,8 +52,23 @@ impl BackupLedger {
         created.push(BackupRecord {
             timestamp_dir: timestamp_dir.to_path_buf(),
             type_subdir,
+            directory_name: directory_name.to_string(),
             system,
         });
+    }
+
+    /// Whether this run already put a backup at
+    /// `<timestamp_dir>/<type_subdir>/<directory_name>`.
+    fn used(&self, timestamp_dir: &Path, type_subdir: &str, directory_name: &str) -> bool {
+        self.created
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|record| {
+                record.timestamp_dir == timestamp_dir
+                    && record.type_subdir == type_subdir
+                    && record.directory_name == directory_name
+            })
     }
 }
 
@@ -118,14 +142,41 @@ fn backup_base_dir_for(component: &InstalledComponent, system_base: &Path) -> Pa
     }
 }
 
-/// The backup directory name for this instant, in the system time zone.
-fn timestamp() -> String {
-    backup_name(jiff::ZonedDateTime::now().datetime())
-}
-
 /// The backup directory name for a local wall time.
 fn backup_name(at: jiff::civil::DateTime) -> String {
     at.strftime(BACKUP_TIMESTAMP_FORMAT).to_string()
+}
+
+/// The backup name for `base/<type>/<directory_name>` at `now`: `now` itself
+/// when nothing is at that path and this run has not used it, else the next
+/// whole second whose path is free. A place this run used counts as taken
+/// whatever the stat says, so a `--system` backup the user cannot look at
+/// still keeps two same-named backups apart. The name keeps the
+/// [`BACKUP_TIMESTAMP_FORMAT`] spelling and the
+/// `<base>/<timestamp>/<type>/<folder name>` layout retention and `record.rs`
+/// `judge` read, so two components of one type and one folder name installed
+/// within one second each keep a whole backup of their own.
+fn free_backup_time(
+    base: &Path,
+    type_dir: &str,
+    directory_name: &str,
+    now: jiff::civil::DateTime,
+    used: &BackupLedger,
+) -> jiff::civil::DateTime {
+    let mut at = now;
+    loop {
+        let timestamp_dir = base.join(backup_name(at));
+        let candidate = timestamp_dir.join(type_dir).join(directory_name);
+        let taken = used.used(&timestamp_dir, type_dir, directory_name)
+            || fs::symlink_metadata(&candidate).is_ok();
+        if !taken {
+            return at;
+        }
+        at = match at.checked_add(std::time::Duration::from_secs(1)) {
+            Ok(next) => next,
+            Err(_) => return at,
+        };
+    }
 }
 
 /// The wall time a backup directory's name encodes, or `None` for a name the
@@ -167,17 +218,7 @@ fn backup_component_at(
     if component.is_system {
         ensure_system_backup_base(&base, trusted)?;
     }
-    let backup = backup_component_in(&base, component)?;
-    if let Some(backup) = &backup
-        && let Some(timestamp_dir) = backup.parent().and_then(Path::parent)
-    {
-        backups.record(
-            timestamp_dir,
-            component.component_type.backup_subdir(),
-            component.is_system,
-        );
-    }
-    Ok(backup)
+    backup_component_in(&base, component, backups)
 }
 
 /// Creates the root-owned system backups base with its own mode, then checks
@@ -279,6 +320,7 @@ fn untrusted_base_failure(base: &Path) -> ComponentFailure {
 fn backup_component_in(
     base: &Path,
     component: &InstalledComponent,
+    backups: &BackupLedger,
 ) -> Result<Option<PathBuf>, ComponentFailure> {
     match component.path.try_exists() {
         Ok(true) => {}
@@ -303,8 +345,15 @@ fn backup_component_in(
     }
 
     let system = component.is_system;
-    let timestamp = timestamp();
     let type_dir = component.component_type.backup_subdir();
+    let now = jiff::ZonedDateTime::now().datetime();
+    let timestamp = backup_name(free_backup_time(
+        base,
+        type_dir,
+        &component.directory_name,
+        now,
+        backups,
+    ));
     let timestamp_dir = base.join(&timestamp);
 
     // handle single files (e.g., color schemes, static wallpapers)
@@ -327,6 +376,7 @@ fn backup_component_in(
             remove_empty_backup_dirs(&backup_path, system);
             return Err(e);
         }
+        backups.record(&timestamp_dir, type_dir, &component.directory_name, system);
 
         return Ok(Some(backup_path));
     }
@@ -339,6 +389,7 @@ fn backup_component_in(
         remove_partial_backup(&backup_path, system);
         return Err(e);
     }
+    backups.record(&timestamp_dir, type_dir, &component.directory_name, system);
 
     Ok(Some(backup_path))
 }
@@ -602,7 +653,7 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), ComponentFailure> {
     Ok(())
 }
 
-/// The wall time [`timestamp`] encodes in a backup directory's name.
+/// The wall time [`backup_name`] encodes in a backup directory's name.
 const BACKUP_TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H-%M-%S";
 
 /// Orders backups oldest first: by the wall time the name encodes, and a
@@ -882,7 +933,7 @@ pub(in crate::installer) mod tests {
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
         let component = component_at(src.clone());
 
-        let error = backup_component_in(&base, &component).unwrap_err();
+        let error = backup_component_in(&base, &component, &BackupLedger::default()).unwrap_err();
 
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(error.message.contains("Permission denied"), "{error:?}");
@@ -910,7 +961,7 @@ pub(in crate::installer) mod tests {
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
         let component = component_at(component_path);
 
-        let error = backup_component_in(&base, &component).unwrap_err();
+        let error = backup_component_in(&base, &component, &BackupLedger::default()).unwrap_err();
 
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(error.message.contains("Permission denied"), "{error:?}");
@@ -1227,7 +1278,7 @@ pub(in crate::installer) mod tests {
             }
             let ledger = BackupLedger::default();
             // The newest is this run's own and must survive.
-            ledger.record(&base.join("2024-01-06T00-00-00"), subdir, true);
+            ledger.record(&base.join("2024-01-06T00-00-00"), subdir, "any-name", true);
 
             prune_backups(&ledger, &Spared::default());
 
@@ -1409,5 +1460,142 @@ pub(in crate::installer) mod tests {
             !target.join("backups").exists(),
             "root's mkdir followed the symlinked ancestor"
         );
+    }
+
+    /// A backup path `base/<timestamp>/<type>/<name>` that a stat finds or
+    /// this run already used at `now` moves to the next whole second, keeping
+    /// the name format `backup_time` reads and the layout retention and `judge`
+    /// use; a free path (a sibling type's or name's backup in the same second
+    /// included) keeps `now`.
+    #[test]
+    fn a_taken_or_used_backup_place_moves_to_the_next_second_in_the_same_name_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let now = jiff::civil::DateTime::strptime(BACKUP_TIMESTAMP_FORMAT, "2026-01-02T03-04-05")
+            .unwrap();
+        let name = backup_name(now);
+        let empty = BackupLedger::default();
+
+        assert_eq!(
+            free_backup_time(base, "color-schemes", "Same.colors", now, &empty),
+            now
+        );
+
+        let taken = base.join(&name).join("color-schemes").join("Same.colors");
+        std::fs::create_dir_all(taken.parent().unwrap()).unwrap();
+        std::fs::write(&taken, b"first").unwrap();
+        std::fs::create_dir_all(base.join(&name).join("icons").join("Other-sibling")).unwrap();
+
+        let next = free_backup_time(base, "color-schemes", "Same.colors", now, &empty);
+        assert_eq!(
+            backup_name(next),
+            "2026-01-02T03-04-06",
+            "the taken second was not left alone"
+        );
+        assert_eq!(backup_time(&backup_name(next)), Some(next));
+        assert_eq!(
+            free_backup_time(base, "icons", "Other", now, &empty),
+            now,
+            "a sibling type's backup in the same second blocked the path"
+        );
+        assert_eq!(
+            backup_name(free_backup_time(
+                base,
+                "icons",
+                "Other-sibling",
+                now,
+                &empty
+            )),
+            "2026-01-02T03-04-06",
+            "the sibling type's taken path did not move"
+        );
+
+        let second_taken = base
+            .join(backup_name(next))
+            .join("color-schemes")
+            .join("Same.colors");
+        std::fs::create_dir_all(second_taken.parent().unwrap()).unwrap();
+        std::fs::write(&second_taken, b"second").unwrap();
+        assert_eq!(
+            backup_name(free_backup_time(
+                base,
+                "color-schemes",
+                "Same.colors",
+                now,
+                &empty
+            )),
+            "2026-01-02T03-04-07"
+        );
+
+        let used = BackupLedger::default();
+        used.record(&base.join(&name), "color-schemes", "Used.colors", false);
+        assert_eq!(
+            backup_name(free_backup_time(
+                base,
+                "color-schemes",
+                "Used.colors",
+                now,
+                &used
+            )),
+            "2026-01-02T03-04-06",
+            "a place this run used counted free"
+        );
+    }
+
+    /// Two components of one type and one folder name each keep a whole backup
+    /// of their own holding only their own bytes, each under a timestamp
+    /// directory `backup_time` reads, even when both backups run in one
+    /// second.
+    #[test]
+    fn two_backups_of_one_name_keep_only_their_own_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("backups");
+        let first_dir = dir.path().join("first/color-schemes");
+        let second_dir = dir.path().join("second/color-schemes");
+        std::fs::create_dir_all(&first_dir).unwrap();
+        std::fs::create_dir_all(&second_dir).unwrap();
+        let first = first_dir.join("Same.colors");
+        let second = second_dir.join("Same.colors");
+        std::fs::write(&first, "[General]\nfirst\n").unwrap();
+        std::fs::write(&second, "[General]\nsecond\n").unwrap();
+        let component = |path: &Path| InstalledComponent {
+            name: "Same".to_string(),
+            directory_name: "Same.colors".to_string(),
+            version: "1.0".to_string(),
+            component_type: ComponentType::ColorScheme,
+            path: path.to_path_buf(),
+            is_system: false,
+            release_date: String::new(),
+        };
+        let ledger = BackupLedger::default();
+
+        let first_backup = backup_component_in(&base, &component(&first), &ledger)
+            .unwrap()
+            .unwrap();
+        let second_backup = backup_component_in(&base, &component(&second), &ledger)
+            .unwrap()
+            .unwrap();
+
+        assert_ne!(
+            first_backup, second_backup,
+            "the second backup shared the first's path"
+        );
+        assert_eq!(std::fs::read(&first_backup).unwrap(), b"[General]\nfirst\n");
+        assert_eq!(
+            std::fs::read(&second_backup).unwrap(),
+            b"[General]\nsecond\n"
+        );
+        for backup in [&first_backup, &second_backup] {
+            let stamp = backup
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                .unwrap();
+            assert!(
+                backup_time(stamp).is_some(),
+                "{stamp:?} is not a backup timestamp"
+            );
+        }
     }
 }

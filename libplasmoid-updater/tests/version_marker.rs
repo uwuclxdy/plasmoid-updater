@@ -7,6 +7,7 @@
 
 mod common;
 
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use common::{CatalogWidget, FakeStore, Listing, Sandbox};
@@ -151,10 +152,16 @@ fn an_installed_marker_never_offers_the_older_store_version() {
     );
 }
 
+/// The `plasma/plasmoids` path a case's registry entry names.
+type PlasmoidsPath = fn(&Sandbox) -> String;
+/// The `XDG_DATA_HOME` a case runs its child with, when it is not the default.
+type DataHomePath = fn(&Sandbox) -> PathBuf;
+
 /// A registry entry that reaches a widget by the path its data directory had
 /// before a move, or through a `..` step, stays beside the update's own with
 /// its old date: the installed version is not offered again, or every run
-/// would download and reinstall it.
+/// would download and reinstall it. The same holds when a `..`-spelled
+/// `XDG_DATA_HOME` keeps the update's own entry beside them.
 #[test]
 fn an_update_beside_an_entry_naming_no_component_is_offered_once() {
     if let Some(child) = common::child() {
@@ -167,10 +174,26 @@ fn an_update_beside_an_entry_naming_no_component_is_offered_once() {
         return;
     }
 
-    for plasmoids in [
-        |_: &Sandbox| "/home/gone/.local/share/plasma/plasmoids".to_string(),
-        |sandbox: &Sandbox| format!("{}/plasma/plasmoids/x/..", sandbox.data_home().display()),
-    ] {
+    let cases: [(PlasmoidsPath, Option<DataHomePath>); 3] = [
+        (
+            |_| "/home/gone/.local/share/plasma/plasmoids".to_string(),
+            None,
+        ),
+        (
+            |sandbox| format!("{}/plasma/plasmoids/x/..", sandbox.data_home().display()),
+            None,
+        ),
+        (
+            |sandbox| {
+                format!(
+                    "{}/plasma/plasmoids",
+                    sandbox.data_home().join("../data").display()
+                )
+            },
+            Some(|sandbox| sandbox.data_home().join("../data")),
+        ),
+    ];
+    for (plasmoids, data_home) in cases {
         let sandbox = Sandbox::new();
         let store = update_fixture(&sandbox, "1.0", "2.0");
         let registry = sandbox.data_home().join("knewstuff3/plasmoids.knsregistry");
@@ -193,9 +216,22 @@ fn an_update_beside_an_entry_naming_no_component_is_offered_once() {
             ),
         )
         .unwrap();
-        sandbox.run_child(
+        let mut command = sandbox.child_command(
             "an_update_beside_an_entry_naming_no_component_is_offered_once",
             store.url(),
+        );
+        if let Some(data_home) = data_home {
+            command.env("XDG_DATA_HOME", data_home(&sandbox));
+        }
+        let output = command.output().unwrap();
+        let marker = sandbox.child_marker();
+        assert!(
+            output.status.success() && marker.exists(),
+            "child run failed ({}; body completed: {})\n--- stdout\n{}\n--- stderr\n{}",
+            output.status,
+            marker.exists(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
         );
     }
 }

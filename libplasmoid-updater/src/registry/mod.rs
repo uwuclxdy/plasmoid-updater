@@ -57,9 +57,11 @@ pub(crate) fn scan_registry_components(
 /// so an entry whose install path lies outside the user's data directories
 /// (or dodges them with `..`) is dropped: it would otherwise name a write
 /// target the user does not own. An entry whose path is no direct child of
-/// one of the type's user install folders is dropped too. Two entries naming
-/// one install are one component, the first entry's: the registry writer
-/// rewrites that entry and drops the rest.
+/// one of the type's user install folders is dropped too. An entry whose
+/// install path has nothing at it is no component and draws one info line,
+/// unless a killed install left its record or its old sibling beside it. Two
+/// entries naming one install are one component, the first entry's: the
+/// registry writer rewrites that entry and drops the rest.
 fn user_components(
     component_type: ComponentType,
     entries: Vec<RegistryEntry>,
@@ -70,6 +72,71 @@ fn user_components(
         entries,
         &utils::InstallDirs::user(component_type, roots),
     )
+}
+
+/// One admitted install path's state on disk, as a stat that does not follow a
+/// last link proves it.
+enum InstallState {
+    /// Something is at the path, a link itself included.
+    Present,
+    /// Nothing is at the path, but a killed install left its install record or
+    /// its `.plasmoid-updater-old` sibling beside it: the component still
+    /// belongs here.
+    Interrupted,
+    /// Nothing is at the path and no killed install's leftover sits beside it.
+    Gone,
+    /// The stat failed for another reason, so the path's state cannot be told.
+    Unknown,
+}
+
+/// The state of an admitted install path: what `paths::absence` proves absent
+/// is gone unless a killed install's record or old sibling sits beside it; any
+/// other stat failure proves nothing and keeps the path.
+fn install_state(path: &Path) -> InstallState {
+    match fs::symlink_metadata(path) {
+        Ok(_) => InstallState::Present,
+        Err(e) if crate::paths::absence(&e).is_some() => {
+            if crate::installer::has_interrupted_leftover_beside(path) {
+                InstallState::Interrupted
+            } else {
+                InstallState::Gone
+            }
+        }
+        Err(_) => InstallState::Unknown,
+    }
+}
+
+/// The `(type, path, system)` triples this process has already logged as
+/// missing, so one scan or many in a process draw one line per type and
+/// missing path.
+static REPORTED_MISSING: LazyLock<Mutex<HashSet<(ComponentType, PathBuf, bool)>>> =
+    LazyLock::new(Mutex::default);
+
+/// Logs once per process that the registry entry `name` of `component_type`
+/// names the absent install `path`, which is no component.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "the entry name and path are registry text, quoted as data"
+)]
+fn report_missing_entry(component_type: ComponentType, system: bool, path: &Path, name: &str) {
+    let first = REPORTED_MISSING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert((component_type, path.to_path_buf(), system));
+    if !first {
+        return;
+    }
+    if system {
+        log::info!(
+            target: "registry",
+            "ignoring {component_type} system entry {name:?}: {path:?} is not on disk"
+        );
+    } else {
+        log::info!(
+            target: "registry",
+            "ignoring {component_type} entry {name:?}: {path:?} is not on disk"
+        );
+    }
 }
 
 /// [`user_components`] against the install folders `install_dirs` gives the
@@ -132,7 +199,12 @@ fn user_components_in(
                 }
                 Err(Refused::Nameless) => return None,
             };
-            if !seen.insert(utils::normalize_path(&path)) {
+            let normalized = utils::normalize_path(&path);
+            if !seen.insert(normalized.clone()) {
+                return None;
+            }
+            if matches!(install_state(&normalized), InstallState::Gone) {
+                report_missing_entry(component_type, false, &normalized, &entry.name);
                 return None;
             }
             Some(InstalledComponent {
@@ -505,10 +577,18 @@ fn scan_system_components(
     scan_system_components_trusting(component_type, roots, crate::paths::is_trusted_system_path)
 }
 
-/// `trusted` decides which roots, `knewstuff3` directories and registry files
-/// the scan may read: a root, its registry directory and the registry file must
-/// each be trusted, so a registry anything running as the user can rewrite
-/// never names a write target that needs root.
+/// `trusted` decides which roots, `knewstuff3` directories, registry files,
+/// install folders and component paths the scan may use: a root, its registry
+/// directory and the registry file must each be trusted, so a registry
+/// anything running as the user can rewrite never names a write target that
+/// needs root. Each install folder of the type is judged before any entry: one
+/// that fails the check draws its own warning and names no component below it.
+/// Every component is judged on its own admitted path, the last link included,
+/// except a killed install's component: its path has nothing at it, and only
+/// the folder it sits in can decide. An entry whose path has nothing at it is
+/// no component and draws one info line, with no trust warning. Two entries
+/// naming one install are one component, the first entry's, compared by the
+/// normalized path.
 fn scan_system_components_trusting(
     component_type: ComponentType,
     roots: &[PathBuf],
@@ -524,6 +604,12 @@ fn scan_system_components_trusting(
         .map(|root| utils::normalize_path(root))
         .collect();
     let install_dirs = utils::InstallDirs::system(component_type, &trusted_roots);
+    let usable_folders: Vec<PathBuf> = install_dirs
+        .folders()
+        .iter()
+        .map(|folder| utils::normalize_path(folder))
+        .filter(|folder| trusted(folder))
+        .collect();
     let mut components = Vec::new();
     let mut seen = HashSet::new();
 
@@ -577,7 +663,24 @@ fn scan_system_components_trusting(
                 }
                 Err(Refused::Nameless) => continue,
             };
-            if !seen.insert(directory_name.clone()) {
+            let normalized = utils::normalize_path(&path);
+            if !seen.insert(normalized.clone()) {
+                continue;
+            }
+            let state = install_state(&normalized);
+            if matches!(state, InstallState::Gone) {
+                report_missing_entry(component_type, true, &normalized, &entry.name);
+                continue;
+            }
+            let folder_passes = normalized
+                .parent()
+                .is_some_and(|parent| usable_folders.iter().any(|folder| folder == parent));
+            if !folder_passes {
+                continue;
+            }
+            if matches!(state, InstallState::Present | InstallState::Unknown)
+                && !trusted(&normalized)
+            {
                 continue;
             }
             components.push(InstalledComponent {
@@ -710,9 +813,11 @@ fn name_parse_error(error: Error, file: fmt::Arguments<'_>) -> Error {
 /// Of the entries answering to one name, the first naming a component in the
 /// folder discovery scans for this type wins; any other, such as the old path
 /// of a moved data directory or a same-named component under another system
-/// root, answers only where none does. The updater records its update in the
-/// scanned component's own entry, so another entry's old date would otherwise
-/// offer the installed version again on every run.
+/// root, answers only where none does, and the newest date of those answers:
+/// the record an update appends is the newest even where it does not count as
+/// the component's own. The updater records its update in the scanned
+/// component's own entry, so another entry's old date would otherwise offer
+/// the installed version again on every run.
 pub(crate) fn load_registry_map(
     component_type: ComponentType,
     system: bool,
@@ -764,14 +869,23 @@ fn load_registry_map_trusting(
     });
     let mut map: HashMap<String, (bool, RegistryEntry)> = HashMap::new();
     for path in registries {
-        let exists = path.try_exists().map_err(|e| Error::Io {
-            path: path.clone(),
-            source: e,
-        })?;
-        if !exists {
-            continue;
+        match path.try_exists() {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(e) if crate::paths::absence(&e).is_some() => continue,
+            Err(e) => {
+                return Err(Error::Io {
+                    path: path.clone(),
+                    source: e,
+                });
+            }
         }
-        for entry in read_registry_file(&path)? {
+        let entries = match read_registry_file(&path) {
+            Ok(entries) => entries,
+            Err(Error::Io { source, .. }) if crate::paths::absence(&source).is_some() => continue,
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
             let Some(directory_name) = utils::lookup_name(&entry.installed_path, &install_dirs)
             else {
                 continue;
@@ -785,7 +899,10 @@ fn load_registry_map_trusting(
                 hash_map::Entry::Vacant(slot) => {
                     slot.insert((own, entry));
                 }
-                hash_map::Entry::Occupied(mut slot) if own && !slot.get().0 => {
+                hash_map::Entry::Occupied(mut slot)
+                    if !slot.get().0
+                        && (own || entry.release_date >= slot.get().1.release_date) =>
+                {
                     slot.insert((own, entry));
                 }
                 hash_map::Entry::Occupied(_) => {}
@@ -925,7 +1042,7 @@ fn build_id_cache_trusting(
         for path in registries {
             let content = match fs::read_to_string(&path) {
                 Ok(content) => content,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if crate::paths::absence(&e).is_some() => continue,
                 Err(e) => {
                     warn_unread_registry(&path, &e);
                     continue;
@@ -949,6 +1066,12 @@ fn build_id_cache_trusting(
                 let Some(installed_path) = raw.first_installed_path() else {
                     continue;
                 };
+                // Discovery reads no component of a registry-only type from an
+                // entry that is nameless or takes a `..` step, so its id is not
+                // the id of the component another entry names there.
+                if ct.registry_only() && (!raw.is_named() || climbs(&installed_path)) {
+                    continue;
+                }
                 let install = install_key(ct, &installed_path, &install_dirs);
                 let Some(dir_name) = utils::extract_directory_name(&install.path) else {
                     continue;
@@ -3384,5 +3507,458 @@ mod tests {
             .position(|line| line.contains("fchmod("))
             .unwrap_or_else(|| panic!("the temp's mode was not set: {log}"));
         assert!(copied < mode, "the owner was copied after the mode: {log}");
+    }
+
+    fn entry(name: &str, installed_path: &Path) -> RegistryEntry {
+        RegistryEntry {
+            name: name.to_string(),
+            version: "1.0".to_string(),
+            installed_path: installed_path.to_path_buf(),
+            release_date: String::new(),
+        }
+    }
+
+    /// A registry entry of a registry-only type whose admitted install path
+    /// has nothing at it is no component in both a user and a system scan and
+    /// draws one info line per process, while a dangling link, a folder reached
+    /// through trailing metadata segments and a folder spelled with a trailing
+    /// slash stay listed, and an entry outside the roots keeps its own warning
+    /// alone.
+    #[test]
+    fn a_gone_registry_entry_is_left_out_in_both_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let wallpapers = root.join("wallpapers");
+        for name in ["Present-gone-x", "Nested-gone-x", "Trailing-gone-x"] {
+            fs::create_dir_all(wallpapers.join(name)).unwrap();
+        }
+        let dangling = wallpapers.join("Dangling-gone-x");
+        std::os::unix::fs::symlink(wallpapers.join("nowhere"), &dangling).unwrap();
+        let gone = wallpapers.join("Gone-gone-x");
+        let trailing = PathBuf::from(format!("{}/", wallpapers.join("Trailing-gone-x").display()));
+        let entries = vec![
+            entry("Present-gone-x", &wallpapers.join("Present-gone-x")),
+            entry("Motto-gone-x", &gone),
+            entry(
+                "Nested-gone-x",
+                &wallpapers.join("Nested-gone-x/metadata.json/metadata.json"),
+            ),
+            entry("Trailing-gone-x", &trailing),
+            entry("Dangling-gone-x", &dangling),
+            entry("Outside-gone-x", Path::new("/opt/Outside-gone-x")),
+        ];
+        let registry = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                format!(
+                    "<stuff category=\"299\"><name>{}</name><version>1.0</version><installedfile>{}</installedfile><id>{}</id></stuff>",
+                    entry.name,
+                    entry.installed_path.display(),
+                    index + 1
+                )
+            })
+            .collect::<String>();
+        fs::create_dir_all(root.join("knewstuff3")).unwrap();
+        fs::write(
+            root.join("knewstuff3/wallpaper.knsregistry"),
+            format!("<hotnewstuffregistry>{registry}</hotnewstuffregistry>"),
+        )
+        .unwrap();
+        let expected = [
+            "Dangling-gone-x",
+            "Nested-gone-x",
+            "Present-gone-x",
+            "Trailing-gone-x",
+        ];
+
+        let dirs = utils::InstallDirs::user_between(
+            ComponentType::Wallpaper,
+            std::slice::from_ref(&root),
+            &root.join("home"),
+            &root.join("config"),
+            &root,
+        );
+        let later = vec![entry("Later-gone-x", &gone)];
+        let mut components = Vec::new();
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            components = user_components_in(ComponentType::Wallpaper, entries, &dirs);
+            user_components_in(ComponentType::Wallpaper, later, &dirs);
+        });
+        let mut names: Vec<&str> = components.iter().map(|c| c.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, expected);
+        assert_eq!(naming(&lines, "Gone-gone-x").len(), 1, "{lines:?}");
+
+        TRUST_QUERIES.lock().unwrap().clear();
+        let mut components = Vec::new();
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            components = scan_system_components_trusting(
+                ComponentType::Wallpaper,
+                std::slice::from_ref(&root),
+                record_trusted,
+            )
+            .unwrap();
+        });
+        let mut names: Vec<&str> = components.iter().map(|c| c.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, expected);
+        assert_eq!(naming(&lines, "Gone-gone-x").len(), 1, "{lines:?}");
+        let queried = TRUST_QUERIES.lock().unwrap().clone();
+        assert!(
+            !queried.contains(&gone),
+            "the gone path was judged by the trust check: {queried:?}"
+        );
+        let folder_at = queried
+            .iter()
+            .position(|path| *path == wallpapers)
+            .unwrap_or_else(|| panic!("the install folder was not judged: {queried:?}"));
+        let component_at = queried
+            .iter()
+            .position(|path| *path == wallpapers.join("Present-gone-x"))
+            .unwrap_or_else(|| panic!("the component was not judged: {queried:?}"));
+        assert!(
+            folder_at < component_at,
+            "the component was judged before its folder: {queried:?}"
+        );
+    }
+
+    /// A component whose files are away because a killed install left its
+    /// record or its `.plasmoid-updater-old` sibling beside the path is not
+    /// gone: it stays listed with its registry name in both scans, while a
+    /// lone `-new` half copy leaves the entry gone.
+    #[test]
+    fn a_killed_installs_leftover_keeps_its_component_listed_and_a_lone_new_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let wallpapers = root.join("wallpapers");
+        fs::create_dir_all(&wallpapers).unwrap();
+        let with_old = wallpapers.join("OldLeftover-killed-x");
+        fs::create_dir_all(wallpapers.join(".OldLeftover-killed-x.plasmoid-updater-old")).unwrap();
+        let with_record = wallpapers.join("RecordLeftover-killed-x");
+        fs::write(
+            wallpapers.join(".RecordLeftover-killed-x.plasmoid-updater-backup"),
+            "backup\n",
+        )
+        .unwrap();
+        let with_new = wallpapers.join("NewLeftover-killed-x");
+        fs::create_dir_all(wallpapers.join(".NewLeftover-killed-x.plasmoid-updater-new")).unwrap();
+        let entries = vec![
+            entry("OldLeftover-killed-x", &with_old),
+            entry("RecordLeftover-killed-x", &with_record),
+            entry("NewLeftover-killed-x", &with_new),
+        ];
+        let registry = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                format!(
+                    "<stuff category=\"299\"><name>{}</name><version>1.0</version><installedfile>{}</installedfile><id>{}</id></stuff>",
+                    entry.name,
+                    entry.installed_path.display(),
+                    index + 1
+                )
+            })
+            .collect::<String>();
+        fs::create_dir_all(root.join("knewstuff3")).unwrap();
+        fs::write(
+            root.join("knewstuff3/wallpaper.knsregistry"),
+            format!("<hotnewstuffregistry>{registry}</hotnewstuffregistry>"),
+        )
+        .unwrap();
+        let expected = ["OldLeftover-killed-x", "RecordLeftover-killed-x"];
+
+        let dirs = utils::InstallDirs::user_between(
+            ComponentType::Wallpaper,
+            std::slice::from_ref(&root),
+            &root.join("home"),
+            &root.join("config"),
+            &root,
+        );
+        let mut user = user_components_in(ComponentType::Wallpaper, entries, &dirs);
+        user.sort_by(|a, b| a.name.cmp(&b.name));
+        let names: Vec<&str> = user.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, expected);
+
+        let mut system = scan_system_components_trusting(
+            ComponentType::Wallpaper,
+            std::slice::from_ref(&root),
+            |_| true,
+        )
+        .unwrap();
+        system.sort_by(|a, b| a.name.cmp(&b.name));
+        let names: Vec<&str> = system.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, expected);
+    }
+
+    /// A system install path whose state cannot be told is still judged by the
+    /// trust check: one that fails it is left out, never listed unjudged.
+    #[test]
+    fn an_install_path_that_cannot_be_looked_at_is_still_judged() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if nix::unistd::Uid::effective().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let wallpapers = root.join("wallpapers");
+        let shut = wallpapers.join("Shut-unknown-a");
+        fs::create_dir_all(&shut).unwrap();
+        fs::create_dir_all(root.join("knewstuff3")).unwrap();
+        fs::write(
+            root.join("knewstuff3/wallpaper.knsregistry"),
+            format!(
+                r#"<hotnewstuffregistry><stuff category="299"><name>Shut</name><version>1.0</version><installedfile>{}</installedfile><id>1</id></stuff></hotnewstuffregistry>"#,
+                shut.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wallpapers, fs::Permissions::from_mode(0o000)).unwrap();
+        let system = scan_system_components_trusting(
+            ComponentType::Wallpaper,
+            std::slice::from_ref(&root),
+            |path| !path.ends_with("Shut-unknown-a"),
+        );
+        fs::set_permissions(&wallpapers, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let system = system.unwrap();
+        assert!(system.is_empty(), "an unjudged path was listed: {system:?}");
+    }
+
+    /// A killed install's leftover in a folder the trust check refuses lists
+    /// nothing, another install folder of the type passing or not.
+    #[test]
+    fn a_leftover_in_a_refused_install_folder_lists_nothing_beside_a_trusted_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let (good, bad) = (root.join("good"), root.join("bad"));
+        fs::create_dir_all(good.join("icons")).unwrap();
+        fs::create_dir_all(good.join("knewstuff3")).unwrap();
+        fs::create_dir_all(bad.join("icons/.Planted-a.plasmoid-updater-old")).unwrap();
+        fs::write(
+            good.join("knewstuff3/icons.knsregistry"),
+            format!(
+                r#"<hotnewstuffregistry><stuff category="132"><name>Planted</name><version>1.0</version><installedfile>{}</installedfile><id>1</id></stuff></hotnewstuffregistry>"#,
+                bad.join("icons/Planted-a").display()
+            ),
+        )
+        .unwrap();
+
+        let components =
+            scan_system_components_trusting(ComponentType::IconTheme, &[good, bad], |path| {
+                path.symlink_metadata().is_ok() && !path.ends_with("bad/icons")
+            })
+            .unwrap();
+
+        assert!(components.is_empty(), "{components:?}");
+    }
+
+    static TRUST_QUERIES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+    fn record_trusted(path: &Path) -> bool {
+        TRUST_QUERIES.lock().unwrap().push(path.to_path_buf());
+        true
+    }
+
+    static FOLDER_QUERIES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+    fn refuse_the_folder(path: &Path) -> bool {
+        FOLDER_QUERIES.lock().unwrap().push(path.to_path_buf());
+        path.file_name() != Some(std::ffi::OsStr::new("wallpapers"))
+    }
+
+    /// A system registry-only type's install folder is judged before its
+    /// entries: one that fails the trust check names no component below it,
+    /// and the component paths are never judged.
+    #[test]
+    fn a_system_install_folder_that_fails_trust_names_no_component_below_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let wallpapers = root.join("wallpapers");
+        fs::create_dir_all(wallpapers.join("Motto-folder-a")).unwrap();
+        let registry_dir = root.join("knewstuff3");
+        fs::create_dir_all(&registry_dir).unwrap();
+        fs::write(
+            registry_dir.join("wallpaper.knsregistry"),
+            format!(
+                r#"<hotnewstuffregistry><stuff category="299"><name>Motto-folder-a</name><version>1.0</version><installedfile>{}</installedfile><id>1</id></stuff></hotnewstuffregistry>"#,
+                wallpapers.join("Motto-folder-a").display()
+            ),
+        )
+        .unwrap();
+        FOLDER_QUERIES.lock().unwrap().clear();
+        let components = scan_system_components_trusting(
+            ComponentType::Wallpaper,
+            std::slice::from_ref(&root),
+            refuse_the_folder,
+        )
+        .unwrap();
+
+        assert!(components.is_empty(), "{components:?}");
+        let queried = FOLDER_QUERIES.lock().unwrap().clone();
+        assert!(queried.contains(&wallpapers), "{queried:?}");
+        assert!(
+            !queried.contains(&wallpapers.join("Motto-folder-a")),
+            "a component below the refused folder was judged: {queried:?}"
+        );
+    }
+
+    fn refuse_bad(path: &Path) -> bool {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_none_or(|name| !name.starts_with("Bad-comptrust-a"))
+    }
+
+    /// Under `--system`, a component whose path fails the trust check is left
+    /// out while a trusted sibling is listed; a user run reads the trust check
+    /// nowhere.
+    #[test]
+    fn a_system_component_that_fails_trust_is_left_out_and_a_user_run_trusts_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let wallpapers = root.join("wallpapers");
+        for name in ["Good-comptrust-a", "Bad-comptrust-a"] {
+            fs::create_dir_all(wallpapers.join(name)).unwrap();
+        }
+        let registry_dir = root.join("knewstuff3");
+        fs::create_dir_all(&registry_dir).unwrap();
+        let stuff = |name: &str| {
+            format!(
+                r#"<stuff category="299"><name>{name}</name><version>1.0</version><installedfile>{}</installedfile><id>1</id></stuff>"#,
+                wallpapers.join(name).display()
+            )
+        };
+        fs::write(
+            registry_dir.join("wallpaper.knsregistry"),
+            format!(
+                "<hotnewstuffregistry>{}{}</hotnewstuffregistry>",
+                stuff("Good-comptrust-a"),
+                stuff("Bad-comptrust-a")
+            ),
+        )
+        .unwrap();
+        let components = scan_system_components_trusting(
+            ComponentType::Wallpaper,
+            std::slice::from_ref(&root),
+            refuse_bad,
+        )
+        .unwrap();
+        let names: Vec<&str> = components.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Good-comptrust-a"]);
+
+        let user_dirs = utils::InstallDirs::user_between(
+            ComponentType::Wallpaper,
+            std::slice::from_ref(&root),
+            &root.join("home"),
+            &root.join("config"),
+            &root,
+        );
+        let components = user_components_in(
+            ComponentType::Wallpaper,
+            vec![
+                entry("Good-comptrust-a", &wallpapers.join("Good-comptrust-a")),
+                entry("Bad-comptrust-a", &wallpapers.join("Bad-comptrust-a")),
+            ],
+            &user_dirs,
+        );
+        assert_eq!(
+            components.len(),
+            2,
+            "the user arm read trust: {components:?}"
+        );
+    }
+
+    /// Two system registry entries of one folder name under two roots are two
+    /// components; two entries spelling one path in two ways are one, the
+    /// first's, compared by the normalized path.
+    #[test]
+    fn two_system_entries_of_one_folder_name_under_two_roots_are_two_components() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+        for base in [&first, &second] {
+            let folder = base.join("color-schemes");
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("Same-dedup-a.colors"), "[General]\n").unwrap();
+        }
+        let first_file = first.join("color-schemes/Same-dedup-a.colors");
+        let second_file = second.join("color-schemes/Same-dedup-a.colors");
+        let dotted = first.join("color-schemes/./Same-dedup-a.colors");
+        let stuff = |name: &str, path: &Path, id: u64| {
+            format!(
+                r#"<stuff category="112"><name>{name}</name><version>1.0</version><installedfile>{}</installedfile><id>{id}</id></stuff>"#,
+                path.display()
+            )
+        };
+        let registry_dir = first.join("knewstuff3");
+        fs::create_dir_all(&registry_dir).unwrap();
+        fs::write(
+            registry_dir.join("colorschemes.knsregistry"),
+            format!(
+                "<hotnewstuffregistry>{}{}{}</hotnewstuffregistry>",
+                stuff("First-dedup-a", &first_file, 1),
+                stuff("Second-dedup-a", &second_file, 2),
+                stuff("Later-dedup-a", &dotted, 3)
+            ),
+        )
+        .unwrap();
+        let second_registry = second.join("knewstuff3");
+        fs::create_dir_all(&second_registry).unwrap();
+        fs::write(
+            second_registry.join("colorschemes.knsregistry"),
+            "<hotnewstuffregistry></hotnewstuffregistry>",
+        )
+        .unwrap();
+        let components =
+            scan_system_components_trusting(ComponentType::ColorScheme, &[first, second], |_| true)
+                .unwrap();
+
+        let listed: Vec<(&str, &Path)> = components
+            .iter()
+            .map(|c| (c.name.as_str(), c.path.as_path()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("First-dedup-a", first_file.as_path()),
+                ("Second-dedup-a", second_file.as_path())
+            ]
+        );
+    }
+
+    /// `knewstuff3` being a regular file, or a registry path too long to name,
+    /// reads as no registry in all three discovery reads, with no line.
+    #[test]
+    fn a_registry_under_a_file_or_too_long_reads_as_no_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let file = root.join("knewstuff3-file-absence-a");
+        fs::write(&file, b"").unwrap();
+        let too_long = root.join("l".repeat(300));
+        let manager = RegistryManager::at(file.join("colorschemes.knsregistry"));
+        let long_manager = RegistryManager::at(too_long.join("colorschemes.knsregistry"));
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            assert!(manager.read_entries().unwrap().is_empty());
+            assert!(long_manager.read_entries().unwrap().is_empty());
+            for directory in [&file, &too_long] {
+                let map = load_registry_map_trusting(
+                    ComponentType::ColorScheme,
+                    false,
+                    directory,
+                    &[],
+                    |_| true,
+                )
+                .unwrap();
+                assert!(map.is_empty(), "{map:?}");
+                let cache = build_id_cache_trusting(false, directory, &[], |_| true);
+                assert!(cache.is_empty(), "{cache:?}");
+            }
+        });
+        assert!(
+            naming(&lines, "absence-a").is_empty() && naming(&lines, &"l".repeat(300)).is_empty(),
+            "{lines:?}"
+        );
     }
 }

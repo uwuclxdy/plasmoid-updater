@@ -22,6 +22,7 @@ use super::ComponentFailure;
 use crate::installer::privilege;
 use crate::{
     FailureKind,
+    paths::Trust,
     types::{ComponentType, InstalledComponent},
 };
 
@@ -234,6 +235,23 @@ pub(crate) fn is_installer_sibling(name: &str) -> bool {
     installer_sibling_component(name).is_some() || super::record::is_record_name(name)
 }
 
+/// Whether a killed install left something beside `component` that a scan
+/// must keep listing it for: its `.plasmoid-updater-old` sibling, or its
+/// install record. A lone `.plasmoid-updater-new` sibling is a half copy that
+/// never held the component, and is no leftover. A sibling the stat cannot
+/// tell about counts as one, since it may be there.
+pub(crate) fn has_interrupted_leftover_beside(component: &Path) -> bool {
+    [
+        temp_sibling(component, TEMP_OLD_SUFFIX),
+        super::record::record_path(component),
+    ]
+    .into_iter()
+    .any(|path| match path.symlink_metadata() {
+        Ok(_) => true,
+        Err(e) => crate::paths::absence(&e).is_none(),
+    })
+}
+
 /// Returns whether `path` exists, without folding a failed lookup into "no":
 /// an unsearchable parent is an error, not an absence.
 fn path_present(path: &Path) -> Result<bool, ComponentFailure> {
@@ -381,7 +399,21 @@ pub(crate) fn recover_interrupted_installs(system: bool) {
 /// The directories a recovery scan covers, each once: global themes and splash
 /// screens share one directory, and a second scan of it would only repeat every
 /// decision over the same siblings.
+///
+/// Under `--system`, a type folder that does not pass the trust check is left
+/// out with the check's own warning: in a folder others can change, the repair
+/// moves, restores and deletes nothing.
 pub(super) fn recover_dirs(system: bool) -> Vec<PathBuf> {
+    let dirs = listed_type_dirs(system);
+    if system {
+        keep_trusted_dirs(dirs, crate::paths::system_path_trust)
+    } else {
+        dirs
+    }
+}
+
+/// Every type folder a scan covers, each once, before the trust check.
+pub(super) fn listed_type_dirs(system: bool) -> Vec<PathBuf> {
     let types = if system {
         ComponentType::all()
     } else {
@@ -401,6 +433,14 @@ pub(super) fn recover_dirs(system: bool) -> Vec<PathBuf> {
         dirs.push(dir);
     }
     dirs
+}
+
+/// The directories of `dirs` that pass `trust`: a `--system` folder anything
+/// but root can change is never a repair's target.
+fn keep_trusted_dirs(dirs: Vec<PathBuf>, trust: fn(&Path) -> Trust) -> Vec<PathBuf> {
+    dirs.into_iter()
+        .filter(|dir| matches!(trust(dir), Trust::Trusted))
+        .collect()
 }
 
 /// The components a directory's hidden siblings name, once each.
@@ -2102,6 +2142,45 @@ pub(in crate::installer) mod tests {
             "a dead old copy beside a present component survived"
         );
         assert!(dest.join("metadata.json").is_file());
+    }
+
+    /// The recovery scan takes only `--system` folders that pass the trust
+    /// check: one the check refuses or cannot decide is no repair target, while
+    /// a folder that passes is kept.
+    #[test]
+    fn a_system_folder_that_fails_trust_is_never_a_repair_target() {
+        fn verdict_trusted(_: &Path) -> Trust {
+            Trust::Trusted
+        }
+        fn verdict_refused(_: &Path) -> Trust {
+            Trust::Refused
+        }
+        fn verdict_undecided(path: &Path) -> Trust {
+            Trust::Unreadable {
+                component: path.to_path_buf(),
+                error: std::io::Error::from_raw_os_error(nix::libc::EACCES),
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good");
+        let bad = dir.path().join("bad");
+        let undecided = dir.path().join("undecided");
+        for path in [&good, &bad, &undecided] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+
+        assert_eq!(
+            keep_trusted_dirs(vec![good.clone()], verdict_trusted),
+            std::slice::from_ref(&good)
+        );
+        assert_eq!(
+            keep_trusted_dirs(vec![bad], verdict_refused),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            keep_trusted_dirs(vec![undecided], verdict_undecided),
+            Vec::<PathBuf>::new()
+        );
     }
 
     pub(in crate::installer) fn write_script(path: &Path, body: &str) {

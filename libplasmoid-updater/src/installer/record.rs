@@ -34,7 +34,7 @@ use std::{
 use super::{
     ComponentFailure, InstallSlotGuard,
     backup::{backup_time, restore_component, system_backup_base_dir, user_backup_base_dir},
-    install::recover_dirs,
+    install::listed_type_dirs,
     privilege,
 };
 use crate::{
@@ -99,6 +99,13 @@ pub(crate) struct RecordSites {
     /// sit beside a component one of them names, at a site missing from
     /// `dirs`.
     unread_registries: Vec<UnreadRegistry>,
+    /// A `--system` site that is there and was not read (trust refused or
+    /// could not decide it): a record may sit there, so the walk is partial
+    /// and retention keeps every backup.
+    left_out_sites: bool,
+    /// The system trust check, so a `--system` record naming a component
+    /// that fails it is left out too.
+    trusted: fn(&Path) -> bool,
     /// The backup base a record of this run's mode names, absolute and
     /// folded.
     base: PathBuf,
@@ -114,12 +121,44 @@ impl RecordSites {
     /// not at the first walk: discovery skips the same directory, and a check
     /// runs discovery between the two.
     pub(crate) fn scan(system: bool) -> Self {
-        Self::scan_from(system, crate::registry::registered_paths(system))
+        Self::scan_from(
+            system,
+            crate::registry::registered_paths(system),
+            crate::paths::is_trusted_system_path,
+        )
     }
 
     /// [`Self::scan`] over the registry paths and unread sources a caller
-    /// scanned, so a test builds them from the values it sets.
-    fn scan_from(system: bool, registered: crate::registry::Registered) -> Self {
+    /// scanned, with `trusted` judging a system site, so a test builds them
+    /// from the values it sets. A `--system` site that does not pass adds no
+    /// site: in a folder others can change, the repair and the check's rows
+    /// name nothing there, and the folder draws the trust check's own warning.
+    /// A site that is there and left out makes the walk partial, so retention
+    /// keeps every backup a record there may name; a site `absence` proves
+    /// absent changes nothing.
+    fn scan_from(
+        system: bool,
+        registered: crate::registry::Registered,
+        trusted: fn(&Path) -> bool,
+    ) -> Self {
+        let base = if system {
+            system_backup_base_dir()
+        } else {
+            absolute_normalized(&user_backup_base_dir())
+        };
+        Self::scan_in(system, &listed_type_dirs(system), base, registered, trusted)
+    }
+
+    /// [`Self::scan_from`] over the listed type folders `type_dirs` and backup
+    /// base `base`, so a test builds the folders and the base it checks from
+    /// the values it sets.
+    fn scan_in(
+        system: bool,
+        type_dirs: &[PathBuf],
+        base: PathBuf,
+        registered: crate::registry::Registered,
+        trusted: fn(&Path) -> bool,
+    ) -> Self {
         if system {
             for unread in &registered.unread {
                 if let UnreadRegistry::Directory { dir, why } = unread {
@@ -130,30 +169,40 @@ impl RecordSites {
                 }
             }
         }
-        let base = if system {
-            system_backup_base_dir()
-        } else {
-            absolute_normalized(&user_backup_base_dir())
-        };
+        let mut left_out_sites = false;
         let mut sites = Self {
             dirs: Vec::new(),
             unread_registries: registered.unread,
+            left_out_sites: false,
+            trusted,
             base,
             system,
         };
-        for dir in recover_dirs(system) {
+        for dir in type_dirs {
+            let passes = !system || trusted_site(dir, trusted, &mut left_out_sites);
+            if !passes && site_present(dir) {
+                continue;
+            }
             // An earlier release could read a type's folder itself as a
-            // component, and its record of that folder sits in the parent.
-            if let Some(parent) = dir.parent() {
+            // component, and its record of that folder sits in the parent, the
+            // folder itself there or not.
+            if let Some(parent) = dir.parent()
+                && (!system || trusted_site(parent, trusted, &mut left_out_sites))
+            {
                 sites.add(parent.to_path_buf());
             }
-            sites.add(dir);
+            if passes {
+                sites.add(dir.clone());
+            }
         }
         for component in registered.paths {
-            if let Some(dir) = component.parent() {
+            if let Some(dir) = component.parent()
+                && (!system || trusted_site(dir, trusted, &mut left_out_sites))
+            {
                 sites.add(dir.to_path_buf());
             }
         }
+        sites.left_out_sites = left_out_sites;
         sites
     }
 
@@ -175,15 +224,20 @@ impl RecordSites {
     }
 
     /// Every record in every site, each read and judged once, and whether the
-    /// walk is partial: a registry it could not read, or a site it could not
-    /// read whole, may hide a record, so no caller may treat a record's
-    /// absence as proof. A site read in part gives none of its records.
+    /// walk is partial: a registry it could not read, a site it could not read
+    /// whole, or a `--system` site or component left out by the trust check may
+    /// hide a record, so no caller may treat a record's absence as proof. A
+    /// site read in part gives none of its records, and a record naming a
+    /// component the trust check leaves out is neither acted on nor shown.
     #[expect(
         clippy::unnecessary_debug_formatting,
         reason = "the registry directory is quoted as data: Display prints a newline in it raw"
     )]
     fn records(&self) -> Found {
-        let mut found = Found::default();
+        let mut found = Found {
+            partial: self.left_out_sites,
+            records: Vec::new(),
+        };
         for unread in &self.unread_registries {
             found.partial = true;
             match unread {
@@ -217,9 +271,17 @@ impl RecordSites {
                     continue;
                 }
             };
-            let mut paths = found.paths(dir, entries);
-            paths.sort();
-            let read: Result<Vec<Record>, (PathBuf, std::io::Error)> = paths
+            let paths = found.paths(dir, entries);
+            let mut readable = Vec::with_capacity(paths.len());
+            for path in paths {
+                if self.system && !record_component_trusted(&path, self.trusted) {
+                    found.partial = true;
+                    continue;
+                }
+                readable.push(path);
+            }
+            readable.sort();
+            let read: Result<Vec<Record>, (PathBuf, std::io::Error)> = readable
                 .iter()
                 .filter_map(|path| self.read_listed(path).transpose())
                 .collect();
@@ -285,6 +347,44 @@ impl RecordSites {
             log::warn!(target: "record", "failed to remove {record:?}: {e}");
         }
         removed
+    }
+}
+
+/// Whether a `--system` site passes `trust`. One that does not is left out;
+/// one that is there sets `left_out`, so the walk is partial and retention
+/// keeps every backup a record there may name. A site `paths::absence` proves
+/// absent changes nothing.
+fn trusted_site(dir: &Path, trust: fn(&Path) -> bool, left_out: &mut bool) -> bool {
+    if trust(dir) {
+        return true;
+    }
+    if site_present(dir) {
+        *left_out = true;
+    }
+    false
+}
+
+/// Whether something is at `path`, without following its last link; a path
+/// the stat cannot look at may hold a record.
+fn site_present(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(e) => absence(&e).is_none(),
+    }
+}
+
+/// Whether a `--system` record's component passes `trust`: a component that
+/// is there is judged on its own path, the last link included (the check
+/// draws its one warning); one `paths::absence` proves absent is judged by
+/// its folder.
+fn record_component_trusted(record: &Path, trust: fn(&Path) -> bool) -> bool {
+    let Some(name) = record.file_name().and_then(component_name) else {
+        return false;
+    };
+    let component = record.with_file_name(name);
+    match fs::symlink_metadata(&component) {
+        Err(e) if absence(&e).is_some() => component.parent().is_some_and(trust),
+        _ => trust(&component),
     }
 }
 
@@ -1146,10 +1246,16 @@ fn write_record(
 mod tests {
     use super::*;
 
+    fn all_trusted(_: &Path) -> bool {
+        true
+    }
+
     fn sites(root: &Path, system: bool) -> RecordSites {
         RecordSites {
             dirs: vec![root.join("schemes")],
             unread_registries: Vec::new(),
+            left_out_sites: false,
+            trusted: all_trusted,
             base: root.join("base"),
             system,
         }
@@ -1272,7 +1378,7 @@ mod tests {
             vec![root.clone(), root.clone(), nested.clone()],
             "the base-era install paths were lost"
         );
-        let sites = RecordSites::scan_from(true, registered);
+        let sites = RecordSites::scan_from(true, registered, |_| true);
 
         assert!(
             sites.covers(&root),
@@ -1997,5 +2103,216 @@ mod tests {
             [format!("rm -f {}", record.display())]
         );
         assert!(!record.exists());
+    }
+
+    static REFUSED_UNDER: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+    fn refuse_under_root(path: &Path) -> bool {
+        match REFUSED_UNDER.lock().unwrap().as_deref() {
+            Some(root) => !path.starts_with(root),
+            None => true,
+        }
+    }
+
+    /// A `--system` site that is there and fails the trust check adds no site
+    /// and makes the walk partial, so retention keeps the backup its record
+    /// names; a site `paths::absence` proves absent changes nothing, and a
+    /// site that passes is read.
+    #[test]
+    fn a_system_site_left_out_by_trust_adds_no_record_and_marks_the_walk_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let schemes = root.join("schemes");
+        std::fs::create_dir_all(&schemes).unwrap();
+        let component = schemes.join("S.colors");
+        let record = record_path(&component);
+        let backup = root.join("base/2020-01-01T00-00-00/color-schemes/S.colors");
+        std::fs::write(&record, line(&backup)).unwrap();
+        let registered = |path: PathBuf| crate::registry::Registered {
+            paths: vec![path],
+            unread: Vec::new(),
+        };
+        *REFUSED_UNDER.lock().unwrap() = Some(root.clone());
+
+        let refused =
+            RecordSites::scan_from(true, registered(component.clone()), refuse_under_root);
+        assert!(!refused.holds(&schemes), "a refused site was a record site");
+        let found = refused.records();
+        assert!(
+            !found
+                .records
+                .iter()
+                .any(|found| found.component == component),
+            "a record in a refused site was read"
+        );
+        assert!(
+            found.partial,
+            "a refused site that is there left the walk complete"
+        );
+
+        let absent = RecordSites::scan_from(
+            true,
+            registered(root.join("absent/S.colors")),
+            refuse_under_root,
+        );
+        assert!(
+            !absent.records().partial,
+            "an absent refused site made the walk partial"
+        );
+        *REFUSED_UNDER.lock().unwrap() = None;
+
+        let allowed = RecordSites::scan_from(true, registered(component.clone()), |_| true);
+        assert!(allowed.holds(&schemes));
+        assert!(
+            allowed
+                .records()
+                .records
+                .iter()
+                .any(|found| found.component == component),
+            "a record in a trusted site was not read"
+        );
+    }
+
+    /// As the system trust check does, refuses a path nothing is at.
+    fn trust_present(path: &Path) -> bool {
+        path.symlink_metadata().is_ok()
+    }
+
+    fn refuse_plasmoids(path: &Path) -> bool {
+        trust_present(path) && path.file_name().and_then(|name| name.to_str()) != Some("plasmoids")
+    }
+
+    /// A `--system` record in a trusted site naming a component that fails the
+    /// trust check is neither repaired nor shown, makes the walk partial, and
+    /// keeps its backup; one naming a component that is absent is judged by
+    /// its folder and stays.
+    #[test]
+    fn a_system_record_naming_an_untrusted_component_is_left_out_and_an_absent_one_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let site = root.join("plasma");
+        std::fs::create_dir_all(&site).unwrap();
+        let base = root.join("base");
+        let sites = RecordSites {
+            dirs: vec![site.clone()],
+            unread_registries: Vec::new(),
+            left_out_sites: false,
+            trusted: refuse_plasmoids,
+            base: base.clone(),
+            system: true,
+        };
+
+        let absent = site.join("gone-colors");
+        let absent_backup = base.join("2020-01-01T00-00-00/color-schemes/gone-colors");
+        std::fs::create_dir_all(absent_backup.parent().unwrap()).unwrap();
+        std::fs::write(&absent_backup, b"old-colors").unwrap();
+        let absent_record = record_path(&absent);
+        std::fs::write(&absent_record, line(&absent_backup)).unwrap();
+        let found = sites.records();
+        assert!(
+            found.records.iter().any(|found| found.component == absent),
+            "a record naming an absent component was left out"
+        );
+        assert!(
+            !found.partial,
+            "an absent component was not judged by its trusted folder"
+        );
+
+        let component = site.join("plasmoids");
+        std::fs::create_dir_all(&component).unwrap();
+        std::fs::write(component.join("current"), b"current").unwrap();
+        let backup = base.join("2020-01-01T00-00-01/color-schemes/plasmoids");
+        std::fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        std::fs::write(&backup, b"old-plasmoids").unwrap();
+        let record = record_path(&component);
+        std::fs::write(&record, line(&backup)).unwrap();
+
+        let found = sites.records();
+        assert!(
+            !found
+                .records
+                .iter()
+                .any(|found| found.component == component),
+            "a record naming an untrusted component was read"
+        );
+        assert!(
+            found.partial,
+            "a record naming an untrusted component left the walk complete"
+        );
+        let rows = record_rows(&sites, &[]);
+        assert!(
+            !rows.rows.iter().any(|row| row.path == component),
+            "check named a component the trust check refuses"
+        );
+
+        repair(&sites);
+        assert_eq!(
+            std::fs::read(component.join("current")).unwrap(),
+            b"current",
+            "the repair wrote over an untrusted component"
+        );
+        assert!(
+            record.exists(),
+            "the untrusted component's record was removed"
+        );
+        assert!(absent.exists(), "the absent component was not restored");
+    }
+
+    /// A killed install's record beside a listed type folder that is absent is
+    /// read from the folder's parent: the record is repair work and its only
+    /// backup is spared, so the next update restores the folder before
+    /// retention could drop the backup.
+    #[test]
+    fn an_absent_type_folders_record_in_its_parent_is_read_and_spared() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let parent = root.join("aurorae");
+        fs::create_dir_all(&parent).unwrap();
+        let themes = parent.join("themes");
+        let base = root.join("base");
+        let backup = base.join("2020-01-01T00-00-00/aurorae-themes/themes");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("metadata.json"), b"old-themes").unwrap();
+        let record = record_path(&themes);
+        fs::write(&record, line(&backup)).unwrap();
+        let registered = crate::registry::Registered {
+            paths: Vec::new(),
+            unread: Vec::new(),
+        };
+
+        let mut sites = RecordSites::scan_in(
+            true,
+            std::slice::from_ref(&themes),
+            base,
+            registered,
+            trust_present,
+        );
+
+        let found = sites.records();
+        assert!(
+            found
+                .records
+                .iter()
+                .any(|found| found.component == themes && matches!(found.state, State::Pending(_))),
+            "the parent's record of the absent type folder was not read"
+        );
+        let spared = spared_backups(&sites);
+        let timestamp_dir = backup.ancestors().nth(2).unwrap();
+        assert!(
+            spared.timestamp_dirs.iter().any(|dir| dir == timestamp_dir),
+            "the only backup the record names was not spared: {:?}",
+            spared.timestamp_dirs
+        );
+
+        // The restore itself runs as the test user: the tree and record are
+        // the test's own, so the root elevation path is not exercised.
+        sites.system = false;
+        repair(&sites);
+        assert_eq!(
+            std::fs::read(themes.join("metadata.json")).unwrap(),
+            b"old-themes",
+            "the killed install's type folder was not restored"
+        );
+        assert!(!record.exists(), "the record stayed after the restore");
     }
 }

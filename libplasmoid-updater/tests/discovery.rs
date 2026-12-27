@@ -120,6 +120,21 @@ fn system_theme_dir() -> std::path::PathBuf {
     std::path::Path::new("/usr/share/plasma/look-and-feel").join(BREEZE_DARK)
 }
 
+/// Whether every path component of `path` is a root-owned, non-symlink file or
+/// directory group or others cannot write: the rule the system trust check
+/// applies, which the integration test cannot call directly.
+fn host_trusts(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    path.ancestors().all(|part| {
+        std::fs::symlink_metadata(part).is_ok_and(|metadata| {
+            !metadata.file_type().is_symlink()
+                && metadata.uid() == 0
+                && metadata.mode() & 0o022 == 0
+        })
+    })
+}
+
 #[test]
 fn a_user_registry_does_not_choose_a_system_themes_type() {
     if let Some(child) = common::child() {
@@ -139,6 +154,12 @@ fn a_user_registry_does_not_choose_a_system_themes_type() {
 
     // The real system theme is the fixture: discovery only reads it.
     if !system_theme_dir().is_dir() {
+        return;
+    }
+    // A `--system` scan lists nothing below a host path that fails the trust
+    // check (the CI runner's /usr/share does), so this host cannot show the
+    // difference there.
+    if !host_trusts(&system_theme_dir()) {
         return;
     }
     // A trusted system registry may legitimately name the theme, and then this

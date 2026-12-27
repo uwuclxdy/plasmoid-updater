@@ -59,6 +59,11 @@ impl RawEntry {
         self.id_text.parse().ok()
     }
 
+    /// Whether the entry carries a name: discovery skips one that does not.
+    pub(super) fn is_named(&self) -> bool {
+        !self.name.is_empty()
+    }
+
     pub(super) fn first_installed_path(&self) -> Option<PathBuf> {
         self.installed_files
             .first()
@@ -380,6 +385,42 @@ struct Target {
 }
 
 impl Target {
+    /// The target `listed`, an entry and the index of its matching line, with
+    /// every other record of the install `same` recognizes: an entry all of
+    /// whose lines name it, and each such line that does not open its entry.
+    fn dropping(
+        entries: &[EntryLines],
+        listed: Option<(usize, usize)>,
+        same: impl Fn(&str) -> bool,
+    ) -> Self {
+        let mut target = Self {
+            entry: listed.map(|(entry, _)| entry),
+            file: listed.map(|(_, index)| index + 1),
+            duplicates: Vec::new(),
+            duplicate_entries: Vec::new(),
+        };
+        for (other, lines) in entries.iter().enumerate() {
+            let opening = lines.files.iter().position(|file| !file.is_empty());
+            if Some(other) != target.entry
+                && opening.is_some()
+                && lines
+                    .files
+                    .iter()
+                    .filter(|file| !file.is_empty())
+                    .all(|file| same(file))
+            {
+                target.duplicate_entries.push(other);
+                continue;
+            }
+            for (index, file) in lines.files.iter().enumerate() {
+                if Some(index) != opening && same(file) {
+                    target.duplicates.push((other, index + 1));
+                }
+            }
+        }
+        target
+    }
+
     fn drops_entry(&self, entry: usize) -> bool {
         self.duplicate_entries.contains(&entry)
     }
@@ -392,19 +433,21 @@ impl Target {
 /// Locates the `<stuff>` entry an update belongs to, which of that entry's
 /// `installedfile` elements matched, and the other records of that install.
 ///
-/// An entry belongs to the install only when its first `installedfile` holding
-/// a path (discovery skips an empty one) names it: the normalized resolved
-/// install root, the spelling the id cache keys an install by, with no `..`
-/// step discovery would refuse, so an entry naming another root's same-named
-/// install never answers, and a rewrite never moves a component's record onto
-/// the entry of a component another line names. An entry whose first line
-/// names another install answers no update of this one, whatever a later line
-/// names: the update appends its own record and drops that later line. Of
-/// several entries naming the install, the first does. An entry naming a
-/// spelling of the install that does not resolve to it, such as the old path
-/// of a moved data directory, is no target: the update appends its own record
-/// beside it. `uninstalledfile` records files a component removed, so it never
-/// names the entry an update belongs to.
+/// An entry belongs to the install only when it has a name (discovery reads no
+/// entry without one) and its first `installedfile` holding a path (discovery
+/// skips an empty one) names it: the normalized resolved install root, the
+/// spelling the id cache keys an install by, with no `..` step discovery would
+/// refuse, so an entry naming another root's same-named install never answers,
+/// and a rewrite never moves a component's record onto the entry of a
+/// component another line names. An entry whose first line names another
+/// install answers no update of this one, whatever a later line names: the
+/// update appends its own record and drops that later line. Of several entries
+/// naming the install, the first does; a nameless entry naming it is dropped
+/// with the duplicates. An entry naming a spelling of the install that does
+/// not resolve to it, such as the old path of a moved data directory, is no
+/// target: the update appends its own record beside it. `uninstalledfile`
+/// records files a component removed, so it never names the entry an update
+/// belongs to.
 ///
 /// Every other `installedfile` resolving to the install root records the same
 /// install again: the rewrite drops an entry all of whose lines do, and drops
@@ -420,8 +463,12 @@ fn find_target(xml: &str, fields: &UpdateFields<'_>) -> Result<Option<Target>> {
     let wanted = utils::normalize_path(&fields.install_dirs.resolve(fields.installed_path));
     let entries = installed_files_by_entry(xml)?;
 
-    let listed = entries.iter().enumerate().find_map(|(entry, files)| {
-        files
+    let listed = entries.iter().enumerate().find_map(|(entry, lines)| {
+        if lines.name.is_empty() {
+            return None;
+        }
+        lines
+            .files
             .iter()
             .enumerate()
             .find(|(_, file)| !file.is_empty())
@@ -435,37 +482,14 @@ fn find_target(xml: &str, fields: &UpdateFields<'_>) -> Result<Option<Target>> {
     // A line with a `..` step records no component to discovery, which
     // refuses it, so the update drops none from another entry.
     let same = |file: &str| !has_parent_step(file) && resolve(file) == wanted;
-    let mut target = Target {
-        entry: Some(entry),
-        file: Some(index + 1),
-        duplicates: Vec::new(),
-        duplicate_entries: Vec::new(),
-    };
-    for (other, files) in entries.iter().enumerate() {
-        let opening = files.iter().position(|file| !file.is_empty());
-        if other != entry
-            && opening.is_some()
-            && files
-                .iter()
-                .filter(|file| !file.is_empty())
-                .all(|file| same(file))
-        {
-            target.duplicate_entries.push(other);
-            continue;
-        }
-        for (other_index, file) in files.iter().enumerate() {
-            if Some(other_index) != opening && same(file) {
-                target.duplicates.push((other, other_index + 1));
-            }
-        }
-    }
-    Ok(Some(target))
+    Ok(Some(Target::dropping(&entries, Some((entry, index)), same)))
 }
 
-/// The document with every line recording `fields`' install dropped from an
-/// entry whose first `installedfile` names another install, or `None` when no
-/// line records it there: the entry keeps its own record and fields, and the
-/// caller appends this install's own.
+/// The document without the records of `fields`' install that no entry
+/// belonging to it holds, or `None` when there is none: a line of an entry
+/// whose first `installedfile` names another install, and a nameless entry
+/// naming nothing else, dropped whole. The line that opens an entry stays, as
+/// in [`find_target`], and the caller appends this install's own record.
 ///
 /// Only a line discovery would read records the install: one with no `..`
 /// step, resolving to its install root. A line spelling a `..` step names no
@@ -475,26 +499,11 @@ pub(super) fn drop_stale_lines(xml: &str, fields: &UpdateFields<'_>) -> Result<O
     let resolve = |file: &str| utils::normalize_installed_path(file, fields.install_dirs);
     let wanted = utils::normalize_path(&fields.install_dirs.resolve(fields.installed_path));
     let entries = installed_files_by_entry(xml)?;
-    let mut duplicates = Vec::new();
-    for (entry_index, entry) in entries.iter().enumerate() {
-        for (index, file) in entry.iter().enumerate() {
-            if has_parent_step(file) {
-                continue;
-            }
-            if resolve(file) == wanted {
-                duplicates.push((entry_index, index + 1));
-            }
-        }
-    }
-    if duplicates.is_empty() {
+    let same = |file: &str| !has_parent_step(file) && resolve(file) == wanted;
+    let target = Target::dropping(&entries, None, same);
+    if target.duplicates.is_empty() && target.duplicate_entries.is_empty() {
         return Ok(None);
     }
-    let target = Target {
-        entry: None,
-        file: None,
-        duplicates,
-        duplicate_entries: Vec::new(),
-    };
     rewrite_with_updates(xml, &target, fields)
 }
 
@@ -505,15 +514,24 @@ fn has_parent_step(file: &str) -> bool {
         .any(|component| matches!(component, std::path::Component::ParentDir))
 }
 
-/// Every `<stuff>` entry in document order, as its `installedfile` values. An
-/// entry's file ordinal is its index in its vector plus one, empty elements
-/// included, which is how the rewrite counts them.
-fn installed_files_by_entry(xml: &str) -> Result<Vec<Vec<String>>> {
+/// One `<stuff>` entry as the rewrite reads it: its `<name>` and its
+/// `installedfile` values, empty elements included. An entry's file ordinal is
+/// its index in `files` plus one, which is how the rewrite counts them.
+struct EntryLines {
+    /// The entry's trimmed `<name>` text; discovery reads no entry without
+    /// one.
+    name: String,
+    files: Vec<String>,
+}
+
+/// Every `<stuff>` entry in document order, with its name and `installedfile`
+/// values.
+fn installed_files_by_entry(xml: &str) -> Result<Vec<EntryLines>> {
     let mut reader = Reader::from_str(xml);
 
     let mut current_element = String::new();
     let mut text = String::new();
-    let mut entries: Vec<Vec<String>> = Vec::new();
+    let mut entries: Vec<EntryLines> = Vec::new();
     let mut in_entry = false;
     let mut open = 0usize;
 
@@ -527,31 +545,46 @@ fn installed_files_by_entry(xml: &str) -> Result<Vec<Vec<String>>> {
 
                 if current_element == "stuff" {
                     in_entry = true;
-                    entries.push(Vec::new());
+                    entries.push(EntryLines {
+                        name: String::new(),
+                        files: Vec::new(),
+                    });
                 }
             }
             Ok(Event::Empty(e)) if in_entry && e.name().as_ref() == "installedfile" => {
                 if let Some(entry) = entries.last_mut() {
-                    entry.push(String::new());
+                    entry.files.push(String::new());
                 }
             }
-            Ok(Event::Text(e)) if in_entry && current_element == "installedfile" => {
+            Ok(Event::Text(e))
+                if in_entry && matches!(current_element.as_str(), "installedfile" | "name") =>
+            {
                 text.push_str(&e);
             }
-            Ok(Event::CData(e)) if in_entry && current_element == "installedfile" => {
+            Ok(Event::CData(e))
+                if in_entry && matches!(current_element.as_str(), "installedfile" | "name") =>
+            {
                 text.push_str(&e);
             }
             Ok(Event::GeneralRef(e)) if in_entry && current_element == "installedfile" => {
                 decode_ref(&mut text, &e)?;
             }
+            // Only whether a name is empty counts here, so a reference in one
+            // that does not decode stands as a character, never as an error.
+            Ok(Event::GeneralRef(e)) if in_entry && current_element == "name" => {
+                if decode_ref(&mut text, &e).is_err() {
+                    text.push(char::REPLACEMENT_CHARACTER);
+                }
+            }
             Ok(Event::End(e)) => {
                 open = open.saturating_sub(1);
                 let name = e.name();
-                if in_entry
-                    && name.as_ref() == "installedfile"
-                    && let Some(entry) = entries.last_mut()
-                {
-                    entry.push(element_text(&text).to_string());
+                if in_entry && let Some(entry) = entries.last_mut() {
+                    match name.as_ref() {
+                        "installedfile" => entry.files.push(element_text(&text).to_string()),
+                        "name" => entry.name = element_text(&text).to_string(),
+                        _ => {}
+                    }
                 }
                 if in_entry && name.as_ref() == "stuff" {
                     in_entry = false;
@@ -1352,6 +1385,29 @@ mod tests {
                 "the opening line was dropped"
             );
         }
+    }
+
+    /// An entry without a name is no target, and the line that opens it still
+    /// says whose store id it holds: dropped, it would hand that id to the
+    /// component the next line names.
+    #[test]
+    fn a_nameless_entry_never_hands_its_store_id_to_its_next_install() {
+        let xml = r#"<hotnewstuffregistry>
+  <stuff category="299">
+    <name></name>
+    <installedfile>/d/wallpapers/B/*</installedfile>
+    <installedfile>/d/wallpapers/C/*</installedfile>
+    <id>111</id>
+  </stuff>
+</hotnewstuffregistry>
+"#;
+        let install_dirs = wallpaper_dirs();
+        let mut fields = update_fields(Path::new("/d/wallpapers/B"));
+        fields.component_type = ComponentType::Wallpaper;
+        fields.install_dirs = &install_dirs;
+
+        assert!(update_entry(xml, &fields).unwrap().is_none());
+        assert_eq!(drop_stale_lines(xml, &fields).unwrap(), None);
     }
 
     /// Every other record of the install, whatever its spelling, goes: a

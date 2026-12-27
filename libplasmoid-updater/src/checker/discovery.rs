@@ -7,22 +7,33 @@ use std::{
 };
 
 use crate::{
-    Error, Result, registry,
+    Error, Result,
+    paths::Trust,
+    registry,
     types::{ComponentType, InstalledComponent, PackageMetadata},
 };
 
 /// Discovers all installed Plasmoids.
 ///
-/// When `system` is `true`, scans system-wide directories (`/usr/share/...`);
-/// otherwise scans user directories (`~/.local/share/...`).
+/// When `system` is `true`, scans system-wide directories (`/usr/share/...`)
+/// and trusts only components and type folders that pass the system trust
+/// check; otherwise scans user directories (`~/.local/share/...`).
 ///
 /// One registry file that does not parse is logged and skipped: it must not
-/// hide the components of every other type.
-#[expect(
-    clippy::unnecessary_debug_formatting,
-    reason = "the data directory is quoted as data: Display prints a newline in it raw"
-)]
+/// hide the components of every other type. A listed type folder that cannot
+/// be read, or whose trust the check cannot decide, fails with [`Error::Io`]
+/// naming it; a folder `paths::absence` proves absent is skipped in silence.
 pub(crate) fn find_installed(system: bool) -> Result<Vec<InstalledComponent>> {
+    find_installed_trusting(system, crate::paths::system_path_trust)
+}
+
+/// [`find_installed`] with the system trust check as a parameter, so a test
+/// can judge a fixture folder with a verdict the host's ownership never gives
+/// it.
+fn find_installed_trusting(
+    system: bool,
+    trust: fn(&Path) -> Trust,
+) -> Result<Vec<InstalledComponent>> {
     let types = if system {
         ComponentType::all()
     } else {
@@ -49,21 +60,12 @@ pub(crate) fn find_installed(system: bool) -> Result<Vec<InstalledComponent>> {
         } else {
             component_type.user_path()
         };
-
-        let exists = match path.try_exists() {
-            Ok(exists) => exists,
-            Err(e) => {
-                log::warn!(target: "discovery", "cannot access {path:?}: {e}");
-                false
-            }
+        if path.as_os_str().is_empty() || !scanned_dirs.insert(path.clone()) {
+            continue;
+        }
+        let Some(entries) = type_folder_entries(&path, system, trust)? else {
+            continue;
         };
-        if path.as_os_str().is_empty() || !exists {
-            continue;
-        }
-
-        if !scanned_dirs.insert(path.clone()) {
-            continue;
-        }
 
         // For shared directories (e.g., plasma/look-and-feel), load registry
         // maps for all component types that use this path so we can assign the
@@ -82,11 +84,50 @@ pub(crate) fn find_installed(system: bool) -> Result<Vec<InstalledComponent>> {
             })
             .collect::<Result<_>>()?;
 
-        let discovered = scan_directory(&path, component_type, system, &registry_maps)?;
-        components.extend(discovered);
+        components.extend(scan_directory(
+            entries,
+            &path,
+            component_type,
+            system,
+            &registry_maps,
+            trust,
+        ));
     }
 
     Ok(components)
+}
+
+/// The directory entries of a listed type folder, or `None` when the folder is
+/// skipped. A system folder is judged by the trust check before it is read: a
+/// refusal draws the check's own one-line warning for the folder and lists
+/// nothing below it, and a folder the check cannot decide is an unreadable
+/// one. A folder `paths::absence` proves absent (a regular file in its place
+/// included) skips in silence; any other failure to read it fails naming it.
+fn type_folder_entries(
+    dir: &Path,
+    system: bool,
+    trust: fn(&Path) -> Trust,
+) -> Result<Option<fs::ReadDir>> {
+    if system {
+        match trust(dir) {
+            Trust::Trusted => {}
+            Trust::Refused => return Ok(None),
+            Trust::Unreadable { error, .. } => {
+                return Err(Error::Io {
+                    path: dir.to_path_buf(),
+                    source: error,
+                });
+            }
+        }
+    }
+    match fs::read_dir(dir) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(e) if crate::paths::absence(&e).is_some() => Ok(None),
+        Err(e) => Err(Error::Io {
+            path: dir.to_path_buf(),
+            source: e,
+        }),
+    }
 }
 
 #[expect(
@@ -94,6 +135,7 @@ pub(crate) fn find_installed(system: bool) -> Result<Vec<InstalledComponent>> {
     reason = "the scanned path is store-controlled: Display prints a newline in it raw"
 )]
 fn scan_directory(
+    entries: fs::ReadDir,
     dir: &Path,
     default_type: ComponentType,
     is_system: bool,
@@ -101,16 +143,9 @@ fn scan_directory(
         ComponentType,
         std::collections::HashMap<String, registry::RegistryEntry>,
     )],
-) -> Result<Vec<InstalledComponent>> {
+    trust: fn(&Path) -> Trust,
+) -> Vec<InstalledComponent> {
     let mut components = Vec::new();
-
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) => {
-            log::warn!(target: "discovery", "cannot scan {dir:?}: {e}");
-            return Ok(components);
-        }
-    };
 
     for entry in entries {
         let entry = match entry {
@@ -129,7 +164,6 @@ fn scan_directory(
                 continue;
             }
         }
-
         let Some(directory_name) = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -141,6 +175,12 @@ fn scan_directory(
         // The installer's in-progress siblings hold the same metadata as the
         // component they belong to; reading them lists one install twice.
         if crate::installer::is_installer_sibling(&directory_name) {
+            continue;
+        }
+
+        // Every system component passes the trust check on the path it is
+        // listed under, the last link itself included, before it is listed.
+        if is_system && !matches!(trust(&path), Trust::Trusted) {
             continue;
         }
 
@@ -172,7 +212,7 @@ fn scan_directory(
         });
     }
 
-    Ok(components)
+    components
 }
 
 /// Reads a component's metadata, preferring `metadata.json` over
@@ -253,7 +293,18 @@ fn read_metadata_desktop(package_dir: &Path) -> Option<PackageMetadata> {
             return None;
         }
     };
-    let section = entry.section("Desktop Entry")?;
+    let Some(section) = entry.section("Desktop Entry") else {
+        // An SDDM theme holds `[SddmGreeterTheme]` and no `[Desktop Entry]`,
+        // and stays unlisted without drawing this warning until SDDM themes
+        // have a feature of their own.
+        if entry.section("SddmGreeterTheme").is_none() {
+            log::warn!(
+                target: "discovery",
+                "ignoring {path:?}: it has no [Desktop Entry] section"
+            );
+        }
+        return None;
+    };
 
     let attr = |key: &str| section.attr(key).first().map(|s| s.to_string());
 
@@ -268,4 +319,203 @@ fn read_metadata_desktop(package_dir: &Path) -> Option<PackageMetadata> {
                 .unwrap_or_default(),
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::path::PathBuf;
+
+    fn refused(_: &Path) -> Trust {
+        Trust::Refused
+    }
+
+    fn trusted(_: &Path) -> Trust {
+        Trust::Trusted
+    }
+
+    fn undecided(path: &Path) -> Trust {
+        Trust::Unreadable {
+            component: path.to_path_buf(),
+            error: std::io::Error::from_raw_os_error(nix::libc::EACCES),
+        }
+    }
+
+    /// A user run reads no trust verdict anywhere.
+    fn never_trusted(_: &Path) -> Trust {
+        panic!("a user scan judged a path's trust")
+    }
+
+    static TRUST_QUERIES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+    fn trust_by_widget_name(path: &Path) -> Trust {
+        TRUST_QUERIES.lock().unwrap().push(path.to_path_buf());
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("Bad-"))
+        {
+            Trust::Refused
+        } else {
+            Trust::Trusted
+        }
+    }
+
+    fn widget(dir: &Path, name: &str) {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+        std::fs::write(
+            dir.join(name).join("metadata.json"),
+            format!(r#"{{"KPlugin":{{"Name":"{name}","Version":"1.0"}}}}"#),
+        )
+        .unwrap();
+    }
+
+    /// A type folder `paths::absence` proves absent (a regular file in its
+    /// place included) lists nothing in silence; a system folder the trust
+    /// check refuses lists nothing even when it cannot be read; one the check
+    /// cannot decide, and one the run cannot read, fail with `Error::Io` naming
+    /// the folder.
+    #[test]
+    fn a_type_folder_is_skipped_when_absent_or_refused_and_fails_when_unreadable_or_undecided() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let file = dir.path().join("a-regular-file");
+        std::fs::write(&file, b"x").unwrap();
+        for (path, system) in [(&missing, false), (&file, false), (&missing, true)] {
+            let trust = if system { refused } else { never_trusted };
+            assert!(
+                type_folder_entries(path, system, trust).unwrap().is_none(),
+                "{path:?} was listed"
+            );
+        }
+        let folder = dir.path().join("type-folder");
+        widget(&folder, "Child-a");
+        assert!(
+            type_folder_entries(&folder, true, refused)
+                .unwrap()
+                .is_none(),
+            "a refused folder was listed"
+        );
+        if !nix::unistd::Uid::effective().is_root() {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable = type_folder_entries(&folder, false, never_trusted);
+            let refused_unreadable = type_folder_entries(&folder, true, refused);
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let Err(err) = unreadable else {
+                panic!("a mode-000 folder read as absent");
+            };
+            assert!(
+                matches!(&err, Error::Io { path, .. } if *path == folder),
+                "{err}"
+            );
+            assert!(
+                refused_unreadable.unwrap().is_none(),
+                "a refused unreadable folder was listed"
+            );
+        }
+        let Err(err) = type_folder_entries(&folder, true, undecided) else {
+            panic!("an undecided folder did not fail");
+        };
+        match &err {
+            Error::Io { path, source } => {
+                assert_eq!(path, &folder);
+                assert_eq!(source.raw_os_error(), Some(nix::libc::EACCES));
+            }
+            other => panic!("{other}"),
+        }
+        let entries = type_folder_entries(&folder, true, trusted)
+            .unwrap()
+            .expect("a trusted folder listed nothing");
+        assert_eq!(entries.count(), 1);
+    }
+
+    /// Under `--system`, a folder component whose path fails the trust check is
+    /// left out while a trusted sibling is listed, and an entry that is no
+    /// folder is never judged at all; a user run reads the trust check nowhere.
+    #[test]
+    fn a_system_component_that_fails_trust_is_left_out_and_a_user_run_trusts_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("plasmoids");
+        for name in ["Good-scan-a", "Bad-scan-a"] {
+            widget(&folder, name);
+        }
+        let bad_file = folder.join("Bad-scan-a-file");
+        std::fs::write(&bad_file, b"not a component").unwrap();
+        let maps: Vec<(ComponentType, HashMap<String, registry::RegistryEntry>)> = Vec::new();
+        TRUST_QUERIES.lock().unwrap().clear();
+        let system = scan_directory(
+            fs::read_dir(&folder).unwrap(),
+            &folder,
+            ComponentType::PlasmaWidget,
+            true,
+            &maps,
+            trust_by_widget_name,
+        );
+        let names: Vec<&str> = system.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Good-scan-a"]);
+        let queried = TRUST_QUERIES.lock().unwrap().clone();
+        assert!(
+            !queried.contains(&bad_file),
+            "a plain file was judged by the trust check: {queried:?}"
+        );
+
+        let user = scan_directory(
+            fs::read_dir(&folder).unwrap(),
+            &folder,
+            ComponentType::PlasmaWidget,
+            false,
+            &maps,
+            never_trusted,
+        );
+        assert_eq!(user.len(), 2, "a user scan read trust: {user:?}");
+    }
+
+    /// A `metadata.desktop` without `[Desktop Entry]` warns and its component
+    /// is left out; an SDDM theme's `[SddmGreeterTheme]` alone warns nothing
+    /// and stays unlisted.
+    #[test]
+    fn a_metadata_desktop_without_desktop_entry_warns_and_an_sddm_theme_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("widgets");
+        let widget_dir = folder.join("NoEntry-warn-a");
+        std::fs::create_dir_all(&widget_dir).unwrap();
+        std::fs::write(
+            widget_dir.join("metadata.desktop"),
+            "[Other]\nName=No Entry\n",
+        )
+        .unwrap();
+        let sddm_dir = folder.join("Sddm-warn-a");
+        std::fs::create_dir_all(&sddm_dir).unwrap();
+        std::fs::write(
+            sddm_dir.join("metadata.desktop"),
+            "[SddmGreeterTheme]\nName=Login\n",
+        )
+        .unwrap();
+        let maps: Vec<(ComponentType, HashMap<String, registry::RegistryEntry>)> = Vec::new();
+        let mut components = Vec::new();
+        let lines = crate::testutil::logs::captured_logs_while(|| {
+            components = scan_directory(
+                fs::read_dir(&folder).unwrap(),
+                &folder,
+                ComponentType::PlasmaWidget,
+                false,
+                &maps,
+                never_trusted,
+            );
+        });
+
+        assert!(components.is_empty(), "{components:?}");
+        assert_eq!(
+            crate::testutil::logs::naming(&lines, "NoEntry-warn-a").len(),
+            1,
+            "{lines:?}"
+        );
+        assert!(
+            crate::testutil::logs::naming(&lines, "Sddm-warn-a").is_empty(),
+            "{lines:?}"
+        );
+    }
 }

@@ -162,6 +162,11 @@ impl InstallDirs {
         &self.roots
     }
 
+    /// The type's install folders, normalized.
+    pub(super) fn folders(&self) -> &[PathBuf] {
+        &self.folders
+    }
+
     /// Whether `path` is a run root, a data directory, an install folder of
     /// any type or a folder above one: a folder that holds components and is
     /// never one.

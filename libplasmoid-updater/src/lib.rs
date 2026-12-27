@@ -81,6 +81,13 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// [`Config::excluded_patterns`] leave `available_updates` and are listed in
 /// [`CheckResult::skipped`]; [`update`] applies the same rules to its own run.
 ///
+/// A registry entry of a registry-only type whose install path is no longer on
+/// disk is no component: it is left out with one info-level line per process,
+/// and the registry file is not edited. Under [`Config::system`], a component
+/// or type folder that fails the system trust check is left out with one
+/// warning, and a killed install's component stays listed while its install
+/// record or its old sibling sits beside it.
+///
 /// `available_updates` is empty when every checked component is current —
 /// that is not an error. `diagnostics` can still list components that could
 /// not be checked, so use [`CheckResult::has_updates`] for "is there anything
@@ -102,7 +109,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// - [`Error::Api`] — the store returned a non-success status
 /// - [`Error::Parse`] — a store response could not be parsed (a KNewStuff
 ///   registry file that cannot be parsed is logged and skipped instead)
-/// - [`Error::Io`] — a filesystem scan failed
+/// - [`Error::Io`] — a filesystem scan failed (a listed type folder that cannot
+///   be read or whose trust cannot be decided included)
 /// - [`Error::Config`] — the configuration is unusable
 pub fn check(config: &Config, reporter: &dyn Reporter) -> Result<CheckResult> {
     crate::utils::validate_environment(config.skip_plasma_detection)?;
@@ -261,6 +269,8 @@ impl CheckResult {
 /// - [`Error::MissingTool`] — `bsdtar` is missing, needed to extract archives
 /// - [`Error::Io`] naming the lock file — a sudo run could not take the
 ///   invoking user's ids to create it in that user's cache
+/// - [`Error::Io`] naming a type folder — it cannot be read, or its trust
+///   cannot be decided
 /// - the environment and store errors [`check`] documents
 ///
 /// A component that fails to download, extract or install is not an `Error` —
@@ -455,10 +465,15 @@ impl UpdateResult {
 ///
 /// A registry file that does not parse is logged at error level and skipped, so
 /// a broken registry never hides the components discovered from anywhere else.
+/// A registry entry of a registry-only type whose install path is no longer on
+/// disk is left out, naming it on one info-level line per process; the
+/// registry file is not edited. Under [`Config::system`], a component or type
+/// folder that fails the system trust check is left out with one warning.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Io`] if the filesystem scan fails.
+/// Returns [`Error::Io`] if the filesystem scan fails, a listed type folder
+/// that cannot be read or whose trust cannot be decided included.
 pub fn get_installed(config: &Config) -> Result<Vec<InstalledComponent>> {
     checker::find_installed(config.system)
 }
