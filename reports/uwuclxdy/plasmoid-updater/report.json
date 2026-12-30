@@ -1,13 +1,13 @@
 {
   "repository": "uwuclxdy/plasmoid-updater",
   "ref": "refs/heads/main",
-  "commit": "4e8cc2c202a5c9a7409f5f4a47abeffcee7c77d3",
+  "commit": "34f7298f507b6da349bac97bd1522882e5e53d65",
   "base_ref": "refs/heads/main",
   "coverage": {
     "type": "loc",
     "format": "LCOV",
     "total": 19350,
-    "covered": 15842,
+    "covered": 15841,
     "files": [
       {
         "type": "loc",
@@ -1595,15 +1595,15 @@
             "type": "loc",
             "start_line": 445,
             "end_line": 445,
-            "count": 6354,
-            "count_u64": 6354
+            "count": 6396,
+            "count_u64": 6396
           },
           {
             "type": "loc",
             "start_line": 446,
             "end_line": 446,
-            "count": 6354,
-            "count_u64": 6354
+            "count": 6396,
+            "count_u64": 6396
           },
           {
             "type": "loc",
@@ -1623,15 +1623,15 @@
             "type": "loc",
             "start_line": 449,
             "end_line": 449,
-            "count": 6352,
-            "count_u64": 6352
+            "count": 6394,
+            "count_u64": 6394
           },
           {
             "type": "loc",
             "start_line": 450,
             "end_line": 450,
-            "count": 6352,
-            "count_u64": 6352
+            "count": 6394,
+            "count_u64": 6394
           },
           {
             "type": "loc",
@@ -1665,29 +1665,29 @@
             "type": "loc",
             "start_line": 455,
             "end_line": 455,
-            "count": 6352,
-            "count_u64": 6352
+            "count": 6394,
+            "count_u64": 6394
           },
           {
             "type": "loc",
             "start_line": 456,
             "end_line": 456,
-            "count": 6352,
-            "count_u64": 6352
+            "count": 6394,
+            "count_u64": 6394
           },
           {
             "type": "loc",
             "start_line": 457,
             "end_line": 457,
-            "count": 6352,
-            "count_u64": 6352
+            "count": 6394,
+            "count_u64": 6394
           },
           {
             "type": "loc",
             "start_line": 458,
             "end_line": 458,
-            "count": 6354,
-            "count_u64": 6354
+            "count": 6396,
+            "count_u64": 6396
           },
           {
             "type": "loc",
@@ -24431,8 +24431,8 @@
             "type": "loc",
             "start_line": 663,
             "end_line": 663,
-            "count": 113,
-            "count_u64": 113
+            "count": 112,
+            "count_u64": 112
           },
           {
             "type": "loc",
@@ -28844,7 +28844,7 @@
         "file": "/home/runner/work/plasmoid-updater/plasmoid-updater/libplasmoid-updater/src/installer/download.rs",
         "normalized_path": "libplasmoid-updater/src/installer/download.rs",
         "total": 613,
-        "covered": 539,
+        "covered": 538,
         "blocks": [
           {
             "type": "loc",
@@ -30873,22 +30873,22 @@
             "type": "loc",
             "start_line": 572,
             "end_line": 572,
-            "count": 200322,
-            "count_u64": 200322
+            "count": 200323,
+            "count_u64": 200323
           },
           {
             "type": "loc",
             "start_line": 573,
             "end_line": 573,
-            "count": 200322,
-            "count_u64": 200322
+            "count": 200323,
+            "count_u64": 200323
           },
           {
             "type": "loc",
             "start_line": 574,
             "end_line": 574,
-            "count": 87,
-            "count_u64": 87
+            "count": 88,
+            "count_u64": 88
           },
           {
             "type": "loc",
@@ -30915,15 +30915,15 @@
             "type": "loc",
             "start_line": 579,
             "end_line": 579,
-            "count": 1,
-            "count_u64": 1
+            "count": 0,
+            "count_u64": 0
           },
           {
             "type": "loc",
             "start_line": 580,
             "end_line": 580,
-            "count": 200234,
-            "count_u64": 200234
+            "count": 200235,
+            "count_u64": 200235
           },
           {
             "type": "loc",
@@ -39137,8 +39137,8 @@
             "type": "loc",
             "start_line": 1401,
             "end_line": 1401,
-            "count": 174,
-            "count_u64": 174
+            "count": 175,
+            "count_u64": 175
           },
           {
             "type": "loc",
@@ -39151,15 +39151,15 @@
             "type": "loc",
             "start_line": 1403,
             "end_line": 1403,
-            "count": 1,
-            "count_u64": 1
+            "count": 2,
+            "count_u64": 2
           },
           {
             "type": "loc",
             "start_line": 1404,
             "end_line": 1404,
-            "count": 1,
-            "count_u64": 1
+            "count": 2,
+            "count_u64": 2
           },
           {
             "type": "loc",
@@ -39172,15 +39172,15 @@
             "type": "loc",
             "start_line": 1406,
             "end_line": 1406,
-            "count": 1,
-            "count_u64": 1
+            "count": 2,
+            "count_u64": 2
           },
           {
             "type": "loc",
             "start_line": 1407,
             "end_line": 1407,
-            "count": 1,
-            "count_u64": 1
+            "count": 2,
+            "count_u64": 2
           },
           {
             "type": "loc",
@@ -39347,8 +39347,8 @@
             "type": "loc",
             "start_line": 1448,
             "end_line": 1448,
-            "count": 108,
-            "count_u64": 108
+            "count": 104,
+            "count_u64": 104
           },
           {
             "type": "loc",
@@ -39361,15 +39361,15 @@
             "type": "loc",
             "start_line": 1450,
             "end_line": 1450,
-            "count": 17,
-            "count_u64": 17
+            "count": 13,
+            "count_u64": 13
           },
           {
             "type": "loc",
             "start_line": 1451,
             "end_line": 1451,
-            "count": 17,
-            "count_u64": 17
+            "count": 13,
+            "count_u64": 13
           },
           {
             "type": "loc",
@@ -39382,15 +39382,15 @@
             "type": "loc",
             "start_line": 1453,
             "end_line": 1453,
-            "count": 17,
-            "count_u64": 17
+            "count": 13,
+            "count_u64": 13
           },
           {
             "type": "loc",
             "start_line": 1454,
             "end_line": 1454,
-            "count": 17,
-            "count_u64": 17
+            "count": 13,
+            "count_u64": 13
           },
           {
             "type": "loc",
@@ -121931,22 +121931,22 @@
             "type": "loc",
             "start_line": 144,
             "end_line": 144,
-            "count": 861,
-            "count_u64": 861
+            "count": 850,
+            "count_u64": 850
           },
           {
             "type": "loc",
             "start_line": 145,
             "end_line": 145,
-            "count": 1722,
-            "count_u64": 1722
+            "count": 1700,
+            "count_u64": 1700
           },
           {
             "type": "loc",
             "start_line": 146,
             "end_line": 146,
-            "count": 862,
-            "count_u64": 862
+            "count": 851,
+            "count_u64": 851
           },
           {
             "type": "loc",
@@ -121959,15 +121959,15 @@
             "type": "loc",
             "start_line": 149,
             "end_line": 149,
-            "count": 861,
-            "count_u64": 861
+            "count": 850,
+            "count_u64": 850
           },
           {
             "type": "loc",
             "start_line": 150,
             "end_line": 150,
-            "count": 861,
-            "count_u64": 861
+            "count": 850,
+            "count_u64": 850
           },
           {
             "type": "loc",
@@ -136312,6 +136312,6 @@
       }
     ]
   },
-  "test_execution_time": 53000000000,
-  "timestamp": "2026-12-27T17:39:08.230592066Z"
+  "test_execution_time": 65000000000,
+  "timestamp": "2026-12-30T09:29:15.059037067Z"
 }
